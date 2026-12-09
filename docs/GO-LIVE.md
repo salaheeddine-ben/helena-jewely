@@ -1,0 +1,22 @@
+# Mise en production directe (sans sandbox)
+
+Sans bac à sable, la première vraie écriture dans Jewely est la seule vérification du format. On avance donc par paliers.
+
+## 1. Serveur
+1. VPS Ubuntu avec IP fixe (Hetzner / OVH), un sous-domaine (ex. `sync.helenajoy.fr`) pointé vers son IP (enregistrement A).
+2. `git clone https://github.com/salaheeddine-ben/helena-jewely && cd helena-jewely`
+3. `./deploy/install.sh` : crée `.env`, génère `ADMIN_TOKEN` et `JEWELY_WEBHOOK_URL_TOKEN`, affiche l'IP à faire autoriser par Jewely.
+
+## 2. `.env` de production
+`JEWELY_BASE_URL`, `JEWELY_API_TOKEN` (production), `JEWELY_WEB_SALE_POINT_ID`, `JEWELY_OPERATOR_ID`, `JEWELY_PAYMENT_OPTION_ID`,
+`SHOPIFY_CLIENT_ID` / `SHOPIFY_CLIENT_SECRET`, `PUBLIC_URL=https://<sous-domaine>`, `DRY_RUN=true`, `SYNC_PRODUCTS=false`,
+`JEWELY_ORDER_MODE=customer_order`.
+
+## 3. Paliers
+1. **Lecture seule** (`DRY_RUN=true`) : `npm run discover` puis une vraie commande Shopify. Le log montre les corps qui seraient envoyés : vérifier les montants (centimes / euros), la TVA, le `externalId` `#numéro`.
+2. **Webhooks Shopify** : `npm run setup:webhooks` (avec `DRY_RUN=false` seulement à l'étape suivante).
+3. **Première écriture réelle** : `DRY_RUN=false`, une seule commande de test d'un petit montant. Contrôler dans Jewely : client, paiement (montant exact), commande client, statut « à traiter ». Si Jewely refuse la commande (422), passer `JEWELY_ORDER_FORMAT=order_entries`.
+4. **Régime normal** : surveiller `GET /admin/status` (Bearer `ADMIN_TOKEN`) les premiers jours ; jobs en échec → `POST /admin/retry-dead`.
+
+## 4. Rollback
+`DRY_RUN=true` + `docker compose restart connector` coupe toute écriture. Les enregistrements créés par erreur se corrigent dans Jewely (le `externalId` empêche les doublons).

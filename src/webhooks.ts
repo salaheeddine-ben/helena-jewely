@@ -15,24 +15,22 @@ export function verifyShopifyHmac(rawBody: Buffer, header: string | undefined, s
 }
 
 /**
- * Jewely: the spec says "POST signé HMAC" but doesn't name the header or the encoding. The ERP is Laravel
- * (Spatie), so the likely format is spatie/laravel-webhook-server: header `Signature` = hex(HMAC-SHA256(body, secret)).
- * We accept hex or base64, on the usual headers, against any known secret (one per webhook).
+ * Jewely (integration spec 6.1 / 6.3): headers X-ERP-Timestamp (unix seconds) and X-ERP-Signature = "sha256=" + hex(
+ * HMAC_SHA256(whsec_ secret, timestamp + "." + raw body)). Computed on the raw body, constant-time comparison,
+ * timestamp outside the tolerance window rejected. One secret per webhook, so any known secret may match.
  */
-export function verifyJewelySignature(rawBody: Buffer, headers: Record<string, string | string[] | undefined>, secrets: string[]): boolean {
-  const names = ['signature', 'x-signature', 'x-jewely-signature', 'x-hub-signature-256', 'x-webhook-signature'];
-  const provided = names
-    .map((n) => headers[n])
-    .flatMap((v) => (Array.isArray(v) ? v : v ? [v] : []))
-    .map((v) => v.replace(/^sha256=/i, '').trim());
-  if (!provided.length) return false;
-  for (const secret of secrets.filter(Boolean)) {
-    const mac = createHmac('sha256', secret).update(rawBody);
-    const digest = mac.digest();
-    const candidates = [digest.toString('hex'), digest.toString('base64')];
-    if (provided.some((p) => candidates.some((c) => safeEqual(c, p)))) return true;
-  }
-  return false;
+export function verifyJewelySignature(
+  rawBody: Buffer, headers: Record<string, string | string[] | undefined>, secrets: string[],
+  nowMs = Date.now(), toleranceSec = 300,
+): boolean {
+  const one = (v: string | string[] | undefined) => (Array.isArray(v) ? v[0] : v);
+  const timestamp = one(headers['x-erp-timestamp'])?.trim();
+  const provided = one(headers['x-erp-signature'])?.replace(/^sha256=/i, '').trim();
+  if (!timestamp || !provided) return false;
+  const ts = Number(timestamp);
+  if (!Number.isFinite(ts) || Math.abs(nowMs / 1000 - ts) > toleranceSec) return false;
+  const payload = Buffer.concat([Buffer.from(`${timestamp}.`), rawBody]);
+  return secrets.filter(Boolean).some((secret) => safeEqual(createHmac('sha256', secret).update(payload).digest('hex'), provided));
 }
 
 /**

@@ -7,7 +7,7 @@ export function testConfig(overrides: Partial<Config['jewely']> = {}): Config {
     mappingFile: '/nonexistent/mapping.csv',
     jewely: {
       baseUrl: 'https://erp.test/api/v1', webhookUrlToken: 'tok', webSalePointId: 2, stockSalePointIds: [],
-      operatorId: 7, saleStatus: 'on_hold', orderMode: 'customer_order', paymentOptionId: 5, notifyRoles: ['Admin'], shippingProvisionName: 'Livraison',
+      operatorId: 7, saleStatus: 'on_hold', orderMode: 'customer_order', orderFormat: 'products', paymentOptionId: 5, notifyRoles: ['Admin'], shippingProvisionName: 'Livraison',
       vatRate: 0.2, minIntervalMs: 0, ...overrides,
     },
     shopify: {

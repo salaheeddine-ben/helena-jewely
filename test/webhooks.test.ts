@@ -13,13 +13,17 @@ test('Shopify HMAC: accepts the right signature, rejects a tampered body', () =>
   assert.equal(verifyShopifyHmac(body, undefined, 'secret'), false);
 });
 
-test('Jewely signature: Spatie-style hex on the Signature header, with any of the known secrets', () => {
-  const body = Buffer.from('{"ref":"BAG-001"}');
-  const hex = createHmac('sha256', 's2').update(body).digest('hex');
-  assert.equal(verifyJewelySignature(body, { signature: hex }, ['s1', 's2']), true);
-  assert.equal(verifyJewelySignature(body, { 'x-signature': `sha256=${hex}` }, ['s2']), true);
-  assert.equal(verifyJewelySignature(body, { signature: hex }, ['nope']), false);
-  assert.equal(verifyJewelySignature(body, {}, ['s2']), false);
+test('Jewely signature: HMAC(secret, timestamp + "." + raw body), header X-ERP-Signature, with a time window', () => {
+  const body = Buffer.from('{"event":"stock-removal","id":10483,"ref":"AD1042PG"}');
+  const now = 1_760_438_400_000;
+  const ts = String(now / 1000);
+  const sig = (secret: string, t = ts) => 'sha256=' + createHmac('sha256', secret).update(`${t}.`).update(body).digest('hex');
+  const h = (s: string, t = ts) => ({ 'x-erp-timestamp': t, 'x-erp-signature': s });
+  assert.equal(verifyJewelySignature(body, h(sig('whsec_b')), ['whsec_a', 'whsec_b'], now), true);
+  assert.equal(verifyJewelySignature(body, h(sig('whsec_x')), ['whsec_a'], now), false);
+  assert.equal(verifyJewelySignature(Buffer.from('{}'), h(sig('whsec_a')), ['whsec_a'], now), false, 'tampered body');
+  assert.equal(verifyJewelySignature(body, h(sig('whsec_a')), ['whsec_a'], now + 3_600_000), false, 'timestamp outside the window');
+  assert.equal(verifyJewelySignature(body, {}, ['whsec_a'], now), false);
 });
 
 test('extractJewelyRefs finds product refs and stock entry ids, and ignores brand refs', () => {

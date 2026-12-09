@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { getOrderLink, heldStockEntryIds, openMemoryDb } from '../src/db.ts';
 import { Queue } from '../src/queue.ts';
-import { buildSaleBody, handleCancelledOrder, importOrder, type ShopifyOrder, sizeFromVariantTitle } from '../src/sync/orders.ts';
+import { allocatePayments, vatFor } from '../src/sync/vat.ts';
+import { buildPayments, buildSaleBody, handleCancelledOrder, importOrder, type ShopifyOrder, sizeFromVariantTitle } from '../src/sync/orders.ts';
 import { syncProduct } from '../src/sync/products.ts';
 import type { ErpProduct, ErpStockEntry } from '../src/jewely/types.ts';
 import { entry, product, testConfig } from './fixtures.ts';
@@ -31,7 +32,7 @@ function fakeJewely(products: ErpProduct[], entries: ErpStockEntry[], customers:
 
 function order(over: Partial<ShopifyOrder> = {}): ShopifyOrder {
   return {
-    id: 5001, admin_graphql_api_id: 'gid://shopify/Order/5001', name: '#1001', email: 'claire@example.com',
+    id: 5001, order_number: 1001, admin_graphql_api_id: 'gid://shopify/Order/5001', name: '#1001', email: 'claire@example.com',
     processed_at: '2026-10-10T09:00:00+02:00', currency: 'EUR', total_price: '1209.90', buyer_accepts_marketing: true,
     billing_address: { first_name: 'Claire', last_name: 'Martin', address1: '1 rue de la Paix', city: 'Paris', zip: '75002', country_code: 'FR', phone: '+33600000000' },
     line_items: [{ id: 1, sku: 'BAG-001', title: 'Bague', variant_title: 'Or jaune / 52', quantity: 1, price: '1250.00', discount_allocations: [{ amount: '50.00' }] }],
@@ -40,7 +41,14 @@ function order(over: Partial<ShopifyOrder> = {}): ShopifyOrder {
   };
 }
 
-const fakeShopify = () => ({ tags: [] as string[][], addOrderTags: async function (_id: string, t: string[]) { this.tags.push(t); } });
+const fakeShopify = (total = '1209.90') => ({
+  tags: [] as string[][],
+  addOrderTags: async function (_id: string, t: string[]) { this.tags.push(t); },
+  orderTransactions: async () => [
+    { id: '9001', kind: 'SALE', status: 'SUCCESS', gateway: 'shopify_payments', shop: { amount: total, currency: 'EUR' }, presentment: { amount: total, currency: 'EUR' } },
+    { id: '9002', kind: 'AUTHORIZATION', status: 'SUCCESS', gateway: 'shopify_payments', shop: { amount: total, currency: 'EUR' }, presentment: { amount: total, currency: 'EUR' } },
+  ],
+});
 
 test('stock_first: paid order -> new contact, on_hold sale with the right piece (size from the variant), discount, deposit, hold, tags', async () => {
   const cfg = testConfig({ orderMode: 'stock_first' });
@@ -61,14 +69,17 @@ test('stock_first: paid order -> new contact, on_hold sale with the right piece 
   assert.equal(contact.acceptProspecting, true);
 
   const sale = jewely.calls.find((c) => c.method === 'createSale')!.body;
-  assert.equal(sale.externalId, 'shopify-5001');
+  assert.equal(sale.externalId, '#1001');
   assert.equal(sale.status, 'on_hold');
   assert.equal(sale.salePointId, 2);
   assert.deepEqual(sale.customer, { type: 'contact', id: 1000 });
   assert.deepEqual(sale.operatorsIds, [7]);
-  assert.deepEqual(sale.stocksRemovals, [{ stockEntryId: 1, priceTtc: 1250, discountTtc: 50 }]);
+  assert.deepEqual(sale.stocksRemovals, [{ stockEntryId: 1, priceTtc: 1250, discountTtc: 50, vat: { sluggyName: 'taux-normal' } }]);
   assert.equal(sale.autoTransferStock, true, 'the piece is in another sale point');
-  assert.equal(sale.salesProvisions, undefined, 'the API only accepts whole amounts for provisions: 9.90 is left to the shop');
+  assert.deepEqual(sale.salesProvisions, [{
+    provision: { name: 'Livraison', isCustom: false }, priceTtc: 990, priceHt: 825, discountTtc: 0, isAccepted: true, isOptional: false, vat: { sluggyName: 'taux-normal' },
+  }], 'shipping: cents, not euros');
+  assert.deepEqual(sale.balanceUsedDetails, [{ sourceType: 'payment', sourceId: 1001, value: 120990 }], '(1250-50) EUR + 9.90 EUR, in cents');
   assert.equal(contact.phonesNumbers.length, 2, 'the API requires exactly two phone entries');
   assert.deepEqual(contact.phonesNumbers.map((p: { type: string }) => p.type), ['mobile', 'desk']);
 
@@ -76,13 +87,14 @@ test('stock_first: paid order -> new contact, on_hold sale with the right piece 
   assert.equal(payment.value, 1209.9);
   assert.equal(payment.isDeposit, true);
   assert.equal(payment.optionId, 5);
-  assert.equal(payment.ref, '#1001');
+  assert.equal(payment.ref, 'shopify_tx_9001', 'only the sale/success transaction, with the Shopify transaction id');
+  assert.equal(jewely.calls.filter((c) => c.method === 'createPayment').length, 1);
 
   assert.ok(jewely.calls.some((c) => c.method === 'notify'));
   assert.equal(jewely.calls.some((c) => c.method === 'createOrder'), false);
   assert.deepEqual([...heldStockEntryIds(db)], [1]);
   assert.equal(getOrderLink(db, '5001')!.status, 'synced');
-  assert.deepEqual(shopify.tags[0], ['jewely-sync', 'jewely-vente-1001']);
+  assert.deepEqual(shopify.tags[0], ['jewely-sync', 'jewely-vente-1002']);
 });
 
 test('the webhook arrives again: nothing is created twice', async () => {
@@ -102,15 +114,14 @@ test('stock_first: out of stock -> customer order (commande client) with HT pric
   const cfg = testConfig({ orderMode: 'stock_first' });
   const db = openMemoryDb();
   const jewely = fakeJewely([product()], [entry(1, { size: '52', isAvailable: false })], { 'claire@example.com': 42 });
-  await importOrder({ cfg, db, jewely: jewely as any, shopify: fakeShopify() as any, queue: new Queue(db) }, order({ total_price: '1200.00', shipping_lines: [] }));
+  await importOrder({ cfg, db, jewely: jewely as any, shopify: fakeShopify('1200.00') as any, queue: new Queue(db) }, order({ total_price: '1200.00', shipping_lines: [] }));
 
   assert.equal(jewely.calls.some((c) => c.method === 'createSale'), false);
   const o = jewely.calls.find((c) => c.method === 'createOrder')!.body;
-  assert.equal(o.type, 'customer_command');
-  assert.equal(o.externalId, 'shopify-5001-commande');
-  assert.deepEqual(o.orderEntries, [{ product: { id: 100 }, orderProducts: [{ priceHt: 1000 }] }]);
-  const payment = jewely.calls.find((c) => c.method === 'createPayment')!.body;
-  assert.equal(payment.orderId, 1000);
+  assert.equal(o.externalId, '#1001');
+  assert.equal(o.status, 'validated');
+  assert.deepEqual(o.products, [{ product: { id: 100, ref: 'BAG-001' }, priceTtc: 120000, priceHt: 100000, quantity: 1, size: '52' }], 'cents');
+  assert.deepEqual(o.balanceUsedDetails, [{ source: { type: 'payment', id: 1000 }, value: 120000 }], 'orders use {source:{type,id}}');
 });
 
 test('unknown SKU -> nothing fails: customer + deposit recorded, the line is listed for the shop, order tagged', async () => {
@@ -123,7 +134,7 @@ test('unknown SKU -> nothing fails: customer + deposit recorded, the line is lis
   assert.equal(getOrderLink(db, '5001')!.status, 'partial');
   assert.equal(jewely.calls.some((c) => c.method === 'createOrder' || c.method === 'createSale'), false);
   const payment = jewely.calls.find((c) => c.method === 'createPayment')!.body;
-  assert.equal(payment.orderId, null);
+  assert.equal(payment.ref, 'shopify_tx_9001');
   const n = jewely.calls.find((c) => c.method === 'notify')!.body;
   assert.match(n.name, /à saisir/);
   assert.match(n.description, /Bague \(Or jaune \/ 52\) × 1, 1250\.00 € : SKU BAG-001 absent du mapping/);
@@ -147,7 +158,7 @@ test('customer_order (default): SKUs go through mapping.csv, the colour picks th
     [entry(1, { product: { ref: 'HJNASYG1001' } })], // a piece in stock is NOT taken in this mode
     { 'claire@example.com': 42 },
   );
-  await importOrder({ cfg, db, jewely: jewely as any, shopify: fakeShopify() as any, queue }, order({
+  await importOrder({ cfg, db, jewely: jewely as any, shopify: fakeShopify('2400.00') as any, queue }, order({
     total_price: '2400.00', shipping_lines: [],
     line_items: [
       { id: 1, sku: 'CHOAMSHINEDT', title: 'Choker Amanda Shine', variant_title: 'Or jaune / S/M', quantity: 1, price: '1200.00' },
@@ -157,9 +168,9 @@ test('customer_order (default): SKUs go through mapping.csv, the colour picks th
 
   assert.equal(jewely.calls.some((c) => c.method === 'createSale'), false);
   const o = jewely.calls.find((c) => c.method === 'createOrder')!.body;
-  assert.deepEqual(o.orderEntries.map((e: any) => e.product.id), [12, 11]);
-  assert.deepEqual(o.orderEntries[0].orderProducts, [{ priceHt: 1000 }]);
-  assert.equal(jewely.calls.find((c) => c.method === 'createPayment')!.body.orderId, 1000);
+  assert.deepEqual(o.products.map((e: any) => e.product.id), [12, 11]);
+  assert.equal(o.products[0].priceHt, 100000);
+  assert.deepEqual(o.balanceUsedDetails, [{ source: { type: 'payment', id: 1000 }, value: 240000 }]);
   assert.match(jewely.calls.find((c) => c.method === 'notify')!.body.description, /Choker Amanda Shine \(Or jaune \/ S\/M\) × 1 \(réf\. HJNASYG1001\)/);
   assert.equal(getOrderLink(db, '5001')!.status, 'synced');
   assert.equal(queue.stats().pending, 2, 'stock re-sync queued (one per ref) only because the test config has SYNC_PRODUCTS=true');
@@ -192,7 +203,7 @@ test('cancellation releases the holds and notifies the shop', async () => {
   await handleCancelledOrder(deps, order());
   assert.equal(heldStockEntryIds(db).size, 0);
   assert.equal(getOrderLink(db, '5001')!.status, 'cancelled');
-  assert.match(jewely.calls.at(-1)!.body.description, /Vente #1000/);
+  assert.match(jewely.calls.at(-1)!.body.description, /Vente #1001/);
 });
 
 // ---------- ERP -> Shopify ----------
@@ -276,4 +287,36 @@ test('queue: dedupes pending jobs, retries with backoff, sends permanent errors 
   assert.equal(runs, 1, 'deduplicated, and the retry is scheduled in the future');
   assert.equal(q.stats().pending, 1);
   assert.deepEqual(dead, ['erp.poll']);
+});
+
+// ---------- integration spec: payments, VAT, units ----------
+
+test('foreign currency: the payment is posted in the customer currency with the Shopify rate, never as EUR', () => {
+  const cfg = testConfig();
+  const o = order({ total_price: '2000.00' });
+  const tx = { id: '7', kind: 'sale', status: 'success', gateway: 'stripe', shop: { amount: '2000.00', currency: 'EUR' }, presentment: { amount: '2180.00', currency: 'USD' } };
+  const { bodies } = buildPayments(o, [tx], { type: 'contact', id: 1 }, cfg);
+  assert.equal(bodies[0].payment.value, 2180);
+  assert.equal(bodies[0].payment.currency, 'USD');
+  assert.equal(bodies[0].payment.exchangeRate, 1.09);
+  assert.equal(bodies[0].cents, 200000, 'what is allocated to the documents is the EUR amount');
+  assert.throws(() => buildPayments(o, [{ ...tx, presentment: { amount: '1700.00', currency: 'GBP' } }], { type: 'contact', id: 1 }, cfg), /GBP/);
+});
+
+test('VAT regimes (spec 10) and export flag on the sale', () => {
+  assert.deepEqual(vatFor('FR', 0.2).vat, { sluggyName: 'taux-normal' });
+  assert.deepEqual(vatFor('BE', 0.21).vat, { sluggyName: 'tva-belgique', value: 0.21 });
+  assert.equal(vatFor('DE', 0).vat.sluggyName, 'livraison-intracommunautaire');
+  assert.equal(vatFor('US', 0).vat.sluggyName, 'export-hors-ue');
+  const cfg = testConfig({ orderMode: 'stock_first' });
+  const o = order({ billing_address: { country_code: 'US' }, shipping_lines: [] });
+  const body = buildSaleBody(o, [{ line: o.line_items[0], picked: [entry(1)] }], { type: 'contact', id: 1 }, cfg);
+  assert.equal(body.exportType, 'export');
+  assert.deepEqual(body.stocksRemovals[0].vat, { sluggyName: 'export-hors-ue', value: 0 });
+});
+
+test('a payment is shared between a sale and an order without exceeding what was collected', () => {
+  assert.deepEqual(allocatePayments([{ id: 8823, cents: 216000 }], [120000, 96000]), [[{ id: 8823, value: 120000 }], [{ id: 8823, value: 96000 }]]);
+  assert.deepEqual(allocatePayments([{ id: 1, cents: 99500 }], [0, 98000]), [[], [{ id: 1, value: 98000 }]], '15 EUR of shipping stays as customer credit');
+  assert.deepEqual(allocatePayments([{ id: 1, cents: 5000 }, { id: 2, cents: 5000 }], [8000]), [[{ id: 1, value: 5000 }, { id: 2, value: 3000 }]]);
 });

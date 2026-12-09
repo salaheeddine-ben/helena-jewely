@@ -98,6 +98,9 @@ function migrate(db: Db): void {
       secret TEXT
     );
   `);
+  // One Jewely payment per successful Shopify transaction: JSON [{id, cents}] (id is null in a dry run).
+  const cols = db.prepare('PRAGMA table_info(order_links)').all() as { name: string }[];
+  if (!cols.some((c) => c.name === 'erp_payments')) db.exec('ALTER TABLE order_links ADD COLUMN erp_payments TEXT');
 }
 
 export function kvGet(db: Db, key: string): string | undefined {
@@ -187,6 +190,7 @@ export interface OrderLink {
   erp_sale_id: number | null;
   erp_order_id: number | null;
   erp_payment_id: number | null;
+  erp_payments: string | null;
   erp_customer_type: string | null;
   erp_customer_id: number | null;
   status: string;
@@ -200,19 +204,19 @@ export function getOrderLink(db: Db, shopifyOrderId: string): OrderLink | undefi
 export function upsertOrderLink(db: Db, link: Partial<OrderLink> & { shopify_order_id: string; status: string }): void {
   const cur = getOrderLink(db, link.shopify_order_id);
   const m = {
-    shopify_order_name: null, erp_sale_id: null, erp_order_id: null, erp_payment_id: null,
+    shopify_order_name: null, erp_sale_id: null, erp_order_id: null, erp_payment_id: null, erp_payments: null,
     erp_customer_type: null, erp_customer_id: null, detail: null,
     ...cur, ...link,
   };
   db.prepare(`
-    INSERT INTO order_links(shopify_order_id, shopify_order_name, erp_sale_id, erp_order_id, erp_payment_id,
+    INSERT INTO order_links(shopify_order_id, shopify_order_name, erp_sale_id, erp_order_id, erp_payment_id, erp_payments,
                             erp_customer_type, erp_customer_id, status, detail, updated_at)
-    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(shopify_order_id) DO UPDATE SET
       shopify_order_name = excluded.shopify_order_name, erp_sale_id = excluded.erp_sale_id,
-      erp_order_id = excluded.erp_order_id, erp_payment_id = excluded.erp_payment_id,
+      erp_order_id = excluded.erp_order_id, erp_payment_id = excluded.erp_payment_id, erp_payments = excluded.erp_payments,
       erp_customer_type = excluded.erp_customer_type, erp_customer_id = excluded.erp_customer_id,
       status = excluded.status, detail = excluded.detail, updated_at = excluded.updated_at
-  `).run(m.shopify_order_id, m.shopify_order_name, m.erp_sale_id, m.erp_order_id, m.erp_payment_id,
+  `).run(m.shopify_order_id, m.shopify_order_name, m.erp_sale_id, m.erp_order_id, m.erp_payment_id, m.erp_payments,
     m.erp_customer_type, m.erp_customer_id, m.status, m.detail, Date.now());
 }

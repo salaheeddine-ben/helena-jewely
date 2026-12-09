@@ -57,8 +57,9 @@ async function handleShopify(req: IncomingMessage, res: ServerResponse, cfg: Con
 
 async function handleJewely(req: IncomingMessage, res: ServerResponse, url: URL, type: string, cfg: Config, db: Db, queue: Queue) {
   const raw = await readBody(req);
-  // Two ways to authenticate: the secret token in the URL (which we control), or the HMAC signature (format inferred, see webhooks.ts).
-  const tokenOk = safeEq(url.searchParams.get('token') ?? '', cfg.jewely.webhookUrlToken);
+  // Signed webhooks (X-ERP-Signature, see webhooks.ts) are checked against the whsec_ secrets. The secret token in the
+  // URL is only accepted for an unsigned call; a signature that is present but wrong is always refused.
+  const tokenOk = !header(req, 'x-erp-signature') && safeEq(url.searchParams.get('token') ?? '', cfg.jewely.webhookUrlToken);
   const secrets = (db.prepare('SELECT secret FROM jewely_webhook_secrets WHERE secret IS NOT NULL').all() as { secret: string }[]).map((r) => r.secret);
   const sigOk = verifyJewelySignature(raw, req.headers, secrets);
   if (!tokenOk && !sigOk) {

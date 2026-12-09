@@ -8,14 +8,15 @@
 import type { Config } from '../config.ts';
 import { addStockHold, type Db, getOrderLink, heldStockEntryIds, releaseHoldsForOrder, upsertOrderLink } from '../db.ts';
 import { extractId, type JewelyClient } from '../jewely/client.ts';
-import type { CreateContactBody, CreateSaleBody, CustomerRef, ErpProduct, ErpStockEntry } from '../jewely/types.ts';
+import type { CreateContactBody, CreateOrderBody, CreatePaymentBody, CreateSaleBody, CustomerRef, ErpProduct, ErpStockEntry } from '../jewely/types.ts';
 import { log } from '../lib/log.ts';
 import { parseMoney, round2 } from '../lib/util.ts';
 import { PermanentError, type Queue } from '../queue.ts';
-import type { ShopifyClient } from '../shopify/client.ts';
+import type { ShopifyClient, ShopifyTransaction } from '../shopify/client.ts';
 import { normaliseSize, pickStockEntries } from './mapping.ts';
 import { mappingOptions } from './products.ts';
 import { loadSkuMap, refForLine } from './sku-map.ts';
+import { allocatePayments, vatFor } from './vat.ts';
 
 // Shopify REST webhook payload (orders/paid). Only the fields we use are listed.
 export interface ShopifyAddress {
@@ -25,10 +26,10 @@ export interface ShopifyAddress {
 }
 export interface ShopifyLineItem {
   id: number; sku: string | null; title: string; variant_title?: string | null; quantity: number;
-  price: string; total_discount?: string; discount_allocations?: { amount: string }[];
+  price: string; total_discount?: string; discount_allocations?: { amount: string }[]; tax_lines?: { rate?: number | null }[];
 }
 export interface ShopifyOrder {
-  id: number; admin_graphql_api_id?: string; name: string; email?: string | null; contact_email?: string | null;
+  id: number; order_number?: number; admin_graphql_api_id?: string; name: string; email?: string | null; contact_email?: string | null;
   processed_at?: string | null; created_at?: string; currency: string; total_price: string;
   buyer_accepts_marketing?: boolean; note?: string | null;
   customer?: { first_name?: string | null; last_name?: string | null; email?: string | null; phone?: string | null } | null;
@@ -55,7 +56,9 @@ interface ResolvedLine {
   manual?: string;
 }
 
-export const externalIdFor = (order: Pick<ShopifyOrder, 'id'>) => `shopify-${order.id}`;
+/** "#" + order_number (spec 11.3): the idempotence key of sales AND orders, it must never change once live. */
+export const externalIdFor = (order: Pick<ShopifyOrder, 'order_number' | 'name'>) =>
+  `#${order.order_number ?? order.name.replace(/\D/g, '')}`;
 
 export async function importOrder(deps: OrderDeps, order: ShopifyOrder): Promise<void> {
   const { cfg, db, jewely } = deps;
@@ -78,60 +81,51 @@ export async function importOrder(deps: OrderDeps, order: ShopifyOrder): Promise
   // 2. Line resolution: SKU -> ERP product -> physical pieces
   const resolved = await resolveLines(deps, order);
   const date = order.processed_at ?? order.created_at;
-
-  // 3. Sale for the pieces in stock
-  let saleId = link?.erp_sale_id ?? null;
   const saleLines = resolved.filter((r) => r.picked.length > 0);
-  if (!saleId && saleLines.length) {
-    const body = buildSaleBody(order, saleLines, customer, cfg);
-    const res = await jewely.createSale(body);
+
+  // 3. Payments first: one per successful Shopify transaction, unique `ref` (idempotent), their ids feed the documents
+  let payments: { id: number | null; cents: number }[] = link?.erp_payments ? JSON.parse(link.erp_payments) : [];
+  let paymentWarning: string | null = null;
+  if (!link?.erp_payments && cfg.jewely.paymentOptionId) {
+    const txs = order.admin_graphql_api_id ? await deps.shopify.orderTransactions(order.admin_graphql_api_id) : [];
+    const built = buildPayments(order, txs, customer, cfg);
+    paymentWarning = built.warning;
+    payments = [];
+    for (const body of built.bodies) {
+      const res = await jewely.createPayment(body.payment);
+      payments.push({ id: extractId(res), cents: body.cents });
+    }
+    upsertOrderLink(db, { shopify_order_id: orderId, status: 'pending', erp_payments: JSON.stringify(payments), erp_payment_id: payments[0]?.id ?? null });
+  }
+  const usable = payments.filter((p): p is { id: number; cents: number } => p.id !== null);
+  const paymentId = payments[0]?.id ?? null;
+  const total = parseMoney(order.total_price) ?? 0;
+
+  // 4. Sale for the pieces in stock, customer order for the rest (same externalId on both, spec 9)
+  const backorders = resolved.filter((r) => r.product && r.backorderQty > 0);
+  const saleBody = (link?.erp_sale_id || !saleLines.length) ? null : buildSaleBody(order, saleLines, customer, cfg);
+  const orderBody = (link?.erp_order_id || !backorders.length) ? null : buildOrderBody(order, backorders, customer, cfg, date ?? undefined);
+  const [saleAlloc, orderAlloc] = allocatePayments(usable, [saleBody ? saleCents(saleBody) : 0, orderBody ? orderCents(orderBody) : 0]);
+
+  let saleId = link?.erp_sale_id ?? null;
+  if (saleBody) {
+    if (saleAlloc.length) saleBody.balanceUsedDetails = saleAlloc.map((a) => ({ sourceType: 'payment', sourceId: a.id, value: a.value }));
+    const res = await jewely.createSale(saleBody);
     saleId = extractId(res);
     if (!cfg.dryRun) {
       for (const r of saleLines) for (const e of r.picked) addStockHold(db, e.id, r.product!.ref, orderId);
     }
     upsertOrderLink(db, { shopify_order_id: orderId, status: 'pending', erp_sale_id: saleId });
-    log.info('order.import: ERP sale created', { order: order.name, saleId, pieces: body.stocksRemovals.length });
+    log.info('order.import: ERP sale created', { order: order.name, saleId, pieces: saleBody.stocksRemovals.length });
   }
 
-  // 4. Customer order (commande client) for pieces out of stock or made to order
   let erpOrderId = link?.erp_order_id ?? null;
-  const backorders = resolved.filter((r) => r.product && r.backorderQty > 0);
-  if (!erpOrderId && backorders.length) {
-    const res = await jewely.createOrder({
-      operator: { id: cfg.jewely.operatorId },
-      salePointId: cfg.jewely.webSalePointId,
-      customer,
-      externalId: `${externalIdFor(order)}-commande`,
-      date: date ?? undefined,
-      type: 'customer_command',
-      orderEntries: backorders.map((r) => ({
-        product: { id: r.product!.id },
-        orderProducts: Array.from({ length: r.backorderQty }, () => ({ priceHt: round2(unitNet(r.line) / (1 + cfg.jewely.vatRate)) })),
-      })),
-    });
+  if (orderBody) {
+    if (orderAlloc.length) orderBody.balanceUsedDetails = orderAlloc.map((a) => ({ source: { type: 'payment', id: a.id }, value: a.value }));
+    const res = await jewely.createOrder(orderBody);
     erpOrderId = extractId(res);
     upsertOrderLink(db, { shopify_order_id: orderId, status: 'pending', erp_order_id: erpOrderId });
     log.info('order.import: ERP customer order created', { order: order.name, erpOrderId, lines: backorders.length });
-  }
-
-  // 5. The Shopify payment, recorded as a deposit (acompte) on the customer
-  let paymentId = link?.erp_payment_id ?? null;
-  const total = parseMoney(order.total_price) ?? 0;
-  if (!paymentId && cfg.jewely.paymentOptionId && total > 0) {
-    const res = await jewely.createPayment({
-      customer,
-      salePointId: cfg.jewely.webSalePointId,
-      optionId: cfg.jewely.paymentOptionId,
-      value: total,
-      currency: 'EUR',
-      date: date ?? undefined,
-      isDeposit: true,
-      ref: order.name,
-      description: `Paiement Shopify ${order.name}`,
-      orderId: !saleId && erpOrderId ? erpOrderId : null,
-    });
-    paymentId = extractId(res);
-    upsertOrderLink(db, { shopify_order_id: orderId, status: 'pending', erp_payment_id: paymentId });
   }
 
   // 6. Status, alerting and traceability
@@ -151,8 +145,9 @@ export async function importOrder(deps: OrderDeps, order: ShopifyOrder): Promise
       ...backorders.map((r) => `• ${describe(r.line, r.backorderQty)} (réf. ${r.product!.ref})`),
       manual.length ? 'À saisir à la main (produit non relié à Jewely) :' : null,
       ...manual.map((r) => `⚠ ${describe(r.line)}, ${r.line.price} € : ${r.manual}`),
-      shipping > 0 ? `Livraison : ${shipping.toFixed(2)} €${saleId && !Number.isInteger(shipping) ? ' (à ajouter à la vente : montant non entier, refusé par l\'API)' : ''}.` : null,
-      paymentId ? `Acompte Shopify de ${total.toFixed(2)} € enregistré.` : null,
+      shipping > 0 ? `Livraison : ${shipping.toFixed(2)} €${saleId ? '' : ' (commande sans vente : les frais restent en crédit client)'}.` : null,
+      payments.length ? `Paiement Shopify de ${total.toFixed(2)} € enregistré (${payments.length} transaction${payments.length > 1 ? 's' : ''}).` : null,
+      paymentWarning ? `⚠ ${paymentWarning}` : null,
       order.note ? `Note client : ${order.note}` : null,
     ].filter(Boolean).join('\n'),
   }).catch((e) => log.warn('order.import: notification failed', { error: e }));
@@ -321,19 +316,30 @@ function lineDiscount(line: ShopifyLineItem): number {
   return alloc || parseMoney(line.total_discount) || 0;
 }
 
-/** Builds the POST /sales body. One stock removal per piece; the line discount is spread so that totals match to the cent. */
+const cents = (euros: number) => Math.round(euros * 100);
+
+/** Country and rate that drive the VAT regime (spec 10): billing country, tax rate of the line. */
+function vatOf(order: ShopifyOrder, line?: ShopifyLineItem) {
+  const country = order.billing_address?.country_code ?? order.shipping_address?.country_code;
+  return vatFor(country, line?.tax_lines?.[0]?.rate ?? undefined);
+}
+
+/** Builds the POST /sales body. One stock removal per piece (euros); provisions and payments in cents (spec 13). */
 export function buildSaleBody(order: ShopifyOrder, lines: Pick<ResolvedLine, 'line' | 'picked'>[], customer: CustomerRef, cfg: Config): CreateSaleBody {
   const stocksRemovals: CreateSaleBody['stocksRemovals'] = [];
   let needsTransfer = false;
+  let isExport = false;
 
   for (const { line, picked } of lines) {
     const unitPrice = parseMoney(line.price) ?? 0;
     const discountTotal = round2(lineDiscount(line) * (picked.length / Math.max(1, line.quantity)));
     const perUnit = Math.floor((discountTotal / picked.length) * 100) / 100;
+    const { vat, export: exp } = vatOf(order, line);
+    isExport ||= exp;
     picked.forEach((entry, i) => {
       const isLast = i === picked.length - 1;
       const discountTtc = isLast ? round2(discountTotal - perUnit * (picked.length - 1)) : perUnit;
-      stocksRemovals.push({ stockEntryId: entry.id, priceTtc: unitPrice, discountTtc });
+      stocksRemovals.push({ stockEntryId: entry.id, priceTtc: unitPrice, discountTtc, vat });
       if (entry.salePointId !== cfg.jewely.webSalePointId) needsTransfer = true;
     });
   }
@@ -347,16 +353,104 @@ export function buildSaleBody(order: ShopifyOrder, lines: Pick<ResolvedLine, 'li
     salePointId: cfg.jewely.webSalePointId,
     customer,
     operatorsIds: [cfg.jewely.operatorId],
+    note: `Shopify ${order.name}`,
     stocksRemovals,
     // Pieces held in a physical shop get moved to the web sale point before the sale is created.
     autoTransferStock: needsTransfer,
   };
-  // The spec types salesProvisions[].priceTtc as an integer, so 9.90 would be rejected (422) and block the whole
-  // sale. Only whole amounts are sent; the shop is told to add the others by hand (see importOrder).
-  if (shipping > 0 && Number.isInteger(shipping)) {
-    body.salesProvisions = [{ priceTtc: shipping, provision: { name: cfg.jewely.shippingProvisionName } }];
+  if (isExport) body.exportType = 'export';
+  if (shipping > 0) {
+    const { vat } = vatOf(order);
+    const ttc = cents(shipping);
+    const rate = vat.sluggyName === 'taux-normal' ? cfg.jewely.vatRate : (vat.value ?? 0);
+    body.salesProvisions = [{
+      provision: { name: cfg.jewely.shippingProvisionName, isCustom: false },
+      priceTtc: ttc, priceHt: Math.round(ttc / (1 + rate)), discountTtc: 0, isAccepted: true, isOptional: false,
+      vat: { sluggyName: vat.sluggyName },
+    }];
   }
   return body;
+}
+
+/** Total of the sale in cents, to size the payment allocation: pieces (euros -> cents) + provisions (cents). */
+export function saleCents(body: CreateSaleBody): number {
+  return body.stocksRemovals.reduce((s, r) => s + cents(r.priceTtc - r.discountTtc), 0)
+    + (body.salesProvisions ?? []).reduce((s, p) => s + p.priceTtc - p.discountTtc, 0);
+}
+
+export function orderCents(body: CreateOrderBody): number {
+  if (body.products) return body.products.reduce((s, p) => s + p.priceTtc * p.quantity, 0);
+  return 0;
+}
+
+/** Ring size, when one of the Shopify option values looks like one ("Or blanc / 52", "T49", "51,5"). */
+function sizeGuess(variantTitle: string | null | undefined): string | null {
+  return (variantTitle ?? '').split(' / ').map((p) => p.trim()).find((p) => /^T?\d{2}([.,]\d)?$/.test(p)) ?? null;
+}
+
+/** POST /orders (customer order, spec 8): every amount in cents; one entry per Shopify line. */
+export function buildOrderBody(order: ShopifyOrder, lines: ResolvedLine[], customer: CustomerRef, cfg: Config, date?: string): CreateOrderBody {
+  const base = {
+    operator: { id: cfg.jewely.operatorId },
+    salePointId: cfg.jewely.webSalePointId,
+    customer,
+    externalId: externalIdFor(order),
+    date,
+  };
+  const htOf = (line: ShopifyLineItem, ttc: number) => {
+    const { vat } = vatOf(order, line);
+    const rate = vat.sluggyName === 'taux-normal' ? cfg.jewely.vatRate : (vat.value ?? 0);
+    return Math.round(ttc / (1 + rate));
+  };
+  if (cfg.jewely.orderFormat === 'order_entries') {
+    return {
+      ...base, type: 'customer_command',
+      orderEntries: lines.map((r) => ({
+        product: { id: r.product!.id },
+        orderProducts: Array.from({ length: r.backorderQty }, () => ({ priceHt: round2(htOf(r.line, cents(unitNet(r.line))) / 100) })),
+      })),
+    };
+  }
+  return {
+    ...base,
+    status: 'validated',
+    note: `Shopify ${order.name}`,
+    products: lines.map((r) => {
+      const ttc = cents(unitNet(r.line));
+      return { product: { id: r.product!.id, ref: r.product!.ref }, priceTtc: ttc, priceHt: htOf(r.line, ttc), quantity: r.backorderQty, size: r.size ?? sizeGuess(r.line.variant_title) };
+    }),
+  };
+}
+
+/**
+ * One Jewely payment per successful Shopify transaction (spec 11). Only kind=sale and status=success count.
+ * Amount in the customer's currency with the rate Shopify applied (spec 11.2); `ref` = shopify_tx_<id> is the idempotence key.
+ */
+export function buildPayments(order: ShopifyOrder, txs: ShopifyTransaction[], customer: CustomerRef, cfg: Config):
+  { bodies: { payment: CreatePaymentBody; cents: number }[]; warning: string | null } {
+  const date = order.processed_at ?? order.created_at;
+  const sales = txs.filter((t) => t.kind.toLowerCase() === 'sale' && t.status.toLowerCase() === 'success');
+  const bodies = sales.map((t) => {
+    const shop = parseMoney(t.shop.amount) ?? 0;
+    const presented = parseMoney(t.presentment.amount) ?? 0;
+    const base = {
+      customer, salePointId: cfg.jewely.webSalePointId, optionId: cfg.jewely.paymentOptionId!, date: date ?? undefined,
+      ref: `shopify_tx_${t.id}`, isDeposit: true, description: `Shopify ${order.name} ${t.gateway ?? ''}`.trim(),
+    };
+    if (t.presentment.currency === t.shop.currency) {
+      return { payment: { ...base, value: shop, currency: 'EUR' as const }, cents: cents(shop) };
+    }
+    // Foreign currency: fail loudly rather than post a wrong amount (spec 11.2).
+    if (t.presentment.currency !== 'USD' || !shop || !presented) {
+      throw new PermanentError(`Order ${order.name}: payment in ${t.presentment.currency} can't be booked (Jewely accepts EUR and USD)`);
+    }
+    return { payment: { ...base, value: presented, currency: 'USD' as const, exchangeRate: Math.round((presented / shop) * 1e6) / 1e6 }, cents: cents(shop) };
+  });
+  const paid = bodies.reduce((s, b) => s + b.cents, 0);
+  const total = cents(parseMoney(order.total_price) ?? 0);
+  const warning = !bodies.length && total > 0 ? 'aucun encaissement trouvé sur Shopify (paiement manuel ?) : à enregistrer à la main'
+    : Math.abs(paid - total) > 1 ? `paiements Shopify (${(paid / 100).toFixed(2)} €) différents du total (${(total / 100).toFixed(2)} €)` : null;
+  return { bodies, warning };
 }
 
 export function shippingTotal(order: ShopifyOrder): number {

@@ -72,6 +72,7 @@ export interface Config {
     operatorId: number;
     saleStatus: SaleStatus;
     orderMode: OrderMode;
+    orderFormat: 'products' | 'order_entries';
     paymentOptionId?: number;
     notifyRoles: string[];
     shippingProvisionName: string;
@@ -125,6 +126,7 @@ export function loadConfig(): Config {
       operatorId: int('JEWELY_OPERATOR_ID'),
       saleStatus: (str('JEWELY_SALE_STATUS', 'on_hold') as SaleStatus),
       orderMode: (str('JEWELY_ORDER_MODE', 'customer_order') as OrderMode),
+      orderFormat: (str('JEWELY_ORDER_FORMAT', 'products') as 'products' | 'order_entries'),
       paymentOptionId: optInt('JEWELY_PAYMENT_OPTION_ID'),
       notifyRoles: list('JEWELY_NOTIFY_ROLES', ['Admin', 'Super Admin']),
       shippingProvisionName: str('JEWELY_SHIPPING_PROVISION_NAME', 'Livraison'),

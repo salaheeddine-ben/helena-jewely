@@ -49,35 +49,52 @@ export interface ErpStockEntry {
   createdAt?: string | null;
 }
 
+export interface VatRef { sluggyName: string; value?: number }
+
+/** Units differ per endpoint (spec 13): stocksRemovals in euros, salesProvisions and balanceUsedDetails in cents. */
 export interface CreateSaleBody {
   externalId: string;
   date?: string;
-  status?: 'on_hold' | 'processed';
+  status?: 'on_hold' | 'processed' | 'validated';
   invoiceCurrency?: 'EUR' | 'USD' | 'GBP' | 'CHF';
   salePointId: number;
   customer: CustomerRef;
   operatorsIds: number[];
-  stocksRemovals: { stockEntryId: number; priceTtc: number; discountTtc: number }[];
-  salesProvisions?: { priceTtc: number; provision: { name: string } }[];
+  note?: string;
+  exportType?: 'export';
+  stocksRemovals: { stockEntryId: number; priceTtc: number; discountTtc: number; vat?: VatRef }[];
+  salesProvisions?: {
+    provision: { name: string; isCustom?: boolean };
+    priceTtc: number; priceHt: number; discountTtc: number; isAccepted: boolean; isOptional: boolean; vat: { sluggyName: string };
+  }[];
+  balanceUsedDetails?: { sourceType: 'payment'; sourceId: number; value: number }[];
   autoTransferStock?: boolean;
 }
 
+/** Customer order. `products` (integration spec) or `orderEntries` (OpenAPI v1.2): see JEWELY_ORDER_FORMAT. All amounts in cents. */
 export interface CreateOrderBody {
   operator: { id: number };
   salePointId?: number;
   customer: CustomerRef;
   externalId: string;
   date?: string;
-  orderEntries: { product: { id: number }; orderProducts: { priceHt: number; serialNumber?: string | null }[] }[];
-  type: 'customer_command';
+  status?: string;
+  note?: string;
+  brand?: { id: number };
+  products?: { product: { id: number; ref: string }; priceTtc: number; priceHt: number; quantity: number; size?: string | null }[];
+  orderEntries?: { product: { id: number }; orderProducts: { priceHt: number; serialNumber?: string | null }[] }[];
+  type?: 'customer_command';
+  balanceUsedDetails?: { source: { type: 'payment'; id: number }; value: number }[];
 }
 
+/** `value` in euros (or in the customer's currency when `currency` is not EUR, with the Shopify `exchangeRate`). */
 export interface CreatePaymentBody {
   customer: CustomerRef;
   salePointId: number;
   optionId: number;
   value: number;
   currency?: 'EUR' | 'USD';
+  exchangeRate?: number;
   date?: string;
   description?: string | null;
   ref?: string | null;

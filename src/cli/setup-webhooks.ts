@@ -18,15 +18,20 @@ const existing = cfg.sync.products ? await jewely.listWebhooks() : [];
 if (!cfg.sync.products) console.log('Jewely webhooks: skipped (SYNC_PRODUCTS=false)');
 for (const type of cfg.sync.products ? WEBHOOK_TYPES : []) {
   const endpoint = `${cfg.publicUrl}/webhooks/jewely/${type}?token=${encodeURIComponent(cfg.jewely.webhookUrlToken)}`;
-  const body = { name: `Shopify Helena Joy (${type})`, type, endpoint, method: 'POST' as const };
+  const body = { name: `Shopify Helena Joy (${type})`, type, endpoint, method: 'post' as const, headers: [], params: [] };
   const current = existing.find((h) => h.type === type && h.endpoint.startsWith(`${cfg.publicUrl}/webhooks/jewely/`));
   const res = current ? await jewely.updateWebhook(current.id, body) : await jewely.createWebhook(body);
   const hook = unwrap<{ id?: number; secret?: string | null }>(res) ?? {};
   const id = extractId(res) ?? current?.id;
+  let secret = hook.secret ?? current?.secret ?? null;
+  // The whsec_ secret is only returned at creation. Without it the signature can't be checked: rotate (spec 6.2).
+  if (id && !secret && !cfg.dryRun && !db.prepare('SELECT secret FROM jewely_webhook_secrets WHERE type = ? AND secret IS NOT NULL').get(type)) {
+    secret = unwrap<{ secret?: string }>(await jewely.rotateWebhookSecret(id))?.secret ?? null;
+  }
   if (id) {
     db.prepare(`INSERT INTO jewely_webhook_secrets(type, webhook_id, secret) VALUES(?, ?, ?)
                 ON CONFLICT(type) DO UPDATE SET webhook_id = excluded.webhook_id, secret = COALESCE(excluded.secret, jewely_webhook_secrets.secret)`)
-      .run(type, id, hook.secret ?? current?.secret ?? null);
+      .run(type, id, secret);
   }
   console.log(`Jewely webhook ${type}: ${current ? 'updated' : 'created'} (#${id ?? '?'})`);
 }

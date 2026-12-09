@@ -15,7 +15,7 @@ export class JewelyHttpError extends Error {
     this.status = status;
     this.body = body;
     // Validation errors and missing resources won't fix themselves when retried.
-    this.permanent = status === 422 || status === 404 || status === 400;
+    this.permanent = [400, 401, 403, 404, 422].includes(status); // 401/403: token or permission to fix on the Jewely side (spec 15)
   }
 }
 
@@ -145,7 +145,8 @@ export class JewelyClient {
 
   /** The `ref` filter may be a LIKE match, so we keep exact matches only. */
   async findProductByRef(ref: string): Promise<ErpProduct | undefined> {
-    const items = await this.listAll<ErpProduct>('/products', { ref, perPage: 50 }, 5);
+    // nocache=1: without it the answer comes from a 5-minute cache (spec 7.2).
+    const items = await this.listAll<ErpProduct>('/products', { ref, perPage: 50, nocache: 1 }, 5);
     return items.find((p) => p.ref === ref) ?? items.find((p) => p.ref?.toLowerCase() === ref.toLowerCase());
   }
 
@@ -193,11 +194,12 @@ export class JewelyClient {
     return this.write('POST', '/notifications', { ...input, userTrigger: 'helena-shopify', type: 'integration' });
   }
 
+  rotateWebhookSecret(id: number) { return this.write<unknown>('POST', `/webhooks/${id}/rotate-secret`); }
   listWebhooks() { return this.listAll<ErpWebhook>('/webhooks', { perPage: 100 }, 5); }
-  createWebhook(body: { name: string; type: WebhookType; endpoint: string; method: 'POST' }) {
+  createWebhook(body: { name: string; type: WebhookType; endpoint: string; method: 'post'; headers?: unknown[]; params?: unknown[] }) {
     return this.write<unknown>('POST', '/webhooks', body);
   }
-  updateWebhook(id: number, body: { name: string; type: WebhookType; endpoint: string; method: 'POST' }) {
+  updateWebhook(id: number, body: { name: string; type: WebhookType; endpoint: string; method: 'post'; headers?: unknown[]; params?: unknown[] }) {
     return this.write<unknown>('PUT', `/webhooks/${id}`, body);
   }
 }

@@ -6,6 +6,12 @@ import { log } from '../lib/log.ts';
 import { sleep } from '../lib/util.ts';
 import type { CatalogVariant } from '../sync/sku-map.ts';
 
+export interface ShopifyTransaction {
+  id: string; kind: string; status: string; gateway: string | null;
+  shop: { amount: string; currency: string };
+  presentment: { amount: string; currency: string };
+}
+
 export class ShopifyError extends Error {
   permanent: boolean;
   constructor(message: string, permanent = false) {
@@ -179,6 +185,21 @@ export class ShopifyClient {
 
   async addOrderTags(orderGid: string, tags: string[]) {
     return this.mutate('tagsAdd', TAGS_ADD, { id: orderGid, tags }, 'tagsAdd');
+  }
+
+  /** Transactions of an order (the orders/paid payload doesn't carry them). Amounts come in shop AND customer currency. */
+  async orderTransactions(orderGid: string): Promise<ShopifyTransaction[]> {
+    const data = await this.graphql<{ order: { transactions: any[] } | null }>(`
+      query OrderTransactions($id: ID!) {
+        order(id: $id) { transactions { id kind status gateway
+          amountSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } } } }
+      }`, { id: orderGid });
+    if (!data.order) throw new ShopifyError(`Order ${orderGid} not found`, true);
+    return data.order.transactions.map((t) => ({
+      id: String(t.id).split('/').pop()!, kind: String(t.kind), status: String(t.status), gateway: t.gateway ?? null,
+      shop: { amount: t.amountSet.shopMoney.amount, currency: t.amountSet.shopMoney.currencyCode },
+      presentment: { amount: t.amountSet.presentmentMoney.amount, currency: t.amountSet.presentmentMoney.currencyCode },
+    }));
   }
 
   // ---------- setup helpers ----------

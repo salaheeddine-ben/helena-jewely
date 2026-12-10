@@ -3,6 +3,7 @@
 Sans bac à sable, la première vraie écriture dans Jewely est la seule vérification du format. On avance donc par paliers.
 
 ## 1. Serveur
+0. Le plus rapide : créer le VPS en collant `deploy/cloud-init.yaml` dans le champ « cloud-init / user data ». Tout est installé au premier démarrage ; il reste à remplir `/opt/helena-jewely/.env` puis relancer `./deploy/install.sh`.
 1. VPS Ubuntu avec IP fixe (Hetzner / OVH), un sous-domaine (ex. `sync.helenajoy.fr`) pointé vers son IP (enregistrement A).
 2. `git clone https://github.com/salaheeddine-ben/helena-jewely && cd helena-jewely`
 3. `./deploy/install.sh` : crée `.env`, génère `ADMIN_TOKEN` et `JEWELY_WEBHOOK_URL_TOKEN`, affiche l'IP à faire autoriser par Jewely.

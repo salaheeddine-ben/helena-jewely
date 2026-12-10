@@ -1,0 +1,10 @@
+#cloud-config
+# Paste this as "User data" / "Cloud-init" when creating the VPS (Hetzner, OVH, ...). Ubuntu 24.04.
+# It installs Docker, opens ports 22/80/443, downloads the connector to /opt/helena-jewely and prepares .env.
+package_update: true
+packages: [git, curl, openssl, ufw]
+runcmd:
+  - curl -fsSL https://get.docker.com | sh
+  - ufw allow 22/tcp && ufw allow 80/tcp && ufw allow 443/tcp && ufw --force enable
+  - git clone --branch claude/align-jewely-spec https://github.com/salaheeddine-ben/helena-jewely /opt/helena-jewely
+  - cd /opt/helena-jewely && ./deploy/install.sh > /root/install.log 2>&1

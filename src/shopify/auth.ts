@@ -1,0 +1,65 @@
+// Shopify OAuth "authorization code" grant, for a Dev Dashboard app that lives in ANOTHER organisation than the store
+// (custom distribution): the client credentials grant is refused there ("shop_not_permitted"). When the merchant
+// installs the app (legacy install flow), Shopify redirects to /auth/callback with a one-time `code`; we check the
+// signature, exchange the code for an offline access token and keep it in the data directory.
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+export interface StoredShopifyToken {
+  shop: string;
+  accessToken: string;
+  scope: string;
+  obtainedAt: string;
+}
+
+/** Query-string signature: HMAC-SHA256 (hex, key = client secret) of the sorted `k=v` pairs joined by `&`, without `hmac`. */
+export function verifyOAuthHmac(query: URLSearchParams, secret: string): boolean {
+  const given = query.get('hmac');
+  if (!given || !secret) return false;
+  const message = [...query.entries()]
+    .filter(([k]) => k !== 'hmac')
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => `${k}=${v}`)
+    .join('&');
+  const digest = createHmac('sha256', secret).update(message).digest('hex');
+  const a = Buffer.from(digest);
+  const b = Buffer.from(given);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export function isValidShopDomain(shop: string | null): shop is string {
+  return !!shop && /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(shop);
+}
+
+export function loadStoredToken(file: string): StoredShopifyToken | undefined {
+  if (!existsSync(file)) return undefined;
+  try {
+    const t = JSON.parse(readFileSync(file, 'utf8')) as StoredShopifyToken;
+    return t.accessToken ? t : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function saveStoredToken(file: string, token: StoredShopifyToken): void {
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify(token, null, 2), { mode: 0o600 });
+  chmodSync(file, 0o600);
+}
+
+export async function exchangeAuthorizationCode(
+  shop: string, clientId: string, clientSecret: string, code: string,
+): Promise<{ accessToken: string; scope: string }> {
+  const res = await fetch(`https://${shop}/admin/oauth/access_token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code }),
+    signal: AbortSignal.timeout(20_000),
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`Shopify code exchange failed: HTTP ${res.status} ${text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').slice(0, 300)}`);
+  const body = JSON.parse(text) as { access_token?: string; scope?: string };
+  if (!body.access_token) throw new Error('Shopify code exchange: no access_token in the response');
+  return { accessToken: body.access_token, scope: body.scope ?? '' };
+}

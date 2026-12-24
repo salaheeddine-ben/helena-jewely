@@ -1,9 +1,11 @@
-// Shopify Admin GraphQL client. It authenticates with either a static Admin API token (legacy custom app)
-// or the client credentials grant (Dev Dashboard app in the same organisation as the store; the token lasts 24 h).
+// Shopify Admin GraphQL client. It authenticates with, in this order: a static Admin API token (legacy custom app),
+// the offline token stored at install time (authorization code grant, see auth.ts: Dev Dashboard app in ANOTHER
+// organisation than the store), or the client credentials grant (app in the same organisation; the token lasts 24 h).
 import { randomUUID } from 'node:crypto';
 import type { Config } from '../config.ts';
 import { log } from '../lib/log.ts';
 import { sleep } from '../lib/util.ts';
+import { loadStoredToken } from './auth.ts';
 import type { CatalogVariant } from '../sync/sku-map.ts';
 
 export interface ShopifyTransaction {
@@ -33,9 +35,11 @@ export class ShopifyClient {
 
   private async accessToken(): Promise<string> {
     if (this.cfg.adminToken) return this.cfg.adminToken;
+    const stored = loadStoredToken(this.cfg.tokenFile);
+    if (stored && stored.shop === this.cfg.shop) return stored.accessToken;
     if (this.token && Date.now() < this.tokenExpiresAt - 60_000) return this.token;
     if (!this.cfg.clientId || !this.cfg.clientSecret) {
-      throw new Error('Shopify auth: set SHOPIFY_ADMIN_TOKEN, or SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SECRET');
+      throw new Error('Shopify auth: no token yet. Install the app on the shop (it calls /auth/callback), or set SHOPIFY_ADMIN_TOKEN, or SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SECRET');
     }
     const res = await fetch(`https://${this.cfg.shop}/admin/oauth/access_token`, {
       method: 'POST',
@@ -64,6 +68,9 @@ export class ShopifyClient {
         if (attempt >= 5) throw res instanceof Error ? res : new ShopifyError(`Shopify HTTP ${res.status}`);
         await sleep(1000 * 2 ** attempt);
         continue;
+      }
+      if (res.status === 401 && !this.cfg.adminToken && loadStoredToken(this.cfg.tokenFile)) {
+        throw new ShopifyError('Shopify refused the stored token (401): the app was uninstalled or its token revoked. Reinstall the app on the shop.', true);
       }
       if (res.status === 401 && !this.cfg.adminToken && attempt === 1) {
         this.token = undefined;

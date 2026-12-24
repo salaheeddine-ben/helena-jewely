@@ -86,6 +86,8 @@ export interface Config {
     adminToken?: string;
     clientId?: string;
     clientSecret?: string;
+    /** Offline token obtained at install time (authorization code grant), kept in the data directory. */
+    tokenFile: string;
     webhookSecret: string;
     locationId: string;
     createProducts: boolean;
@@ -103,13 +105,27 @@ export interface Config {
   };
 }
 
+/**
+ * IDs that `npm run discover` prints. While DRY_RUN=true they may be missing (placeholder 0, nothing is written to the ERP),
+ * so the server can already run to receive the Shopify install callback. With DRY_RUN=false they are required.
+ */
+function idUntilGoLive(name: string, dryRun: boolean): number {
+  if (dryRun && optStr(name) === undefined) {
+    process.stderr.write(`config: ${name} is not set, using a placeholder because DRY_RUN=true (required before going live)\n`);
+    return 0;
+  }
+  return int(name);
+}
+
 export function loadConfig(): Config {
   const shopifyClientSecret = optStr('SHOPIFY_CLIENT_SECRET');
+  const dryRun = bool('DRY_RUN', true);
+  const dataDir = str('DATA_DIR', './data');
   return {
     port: int('PORT', 3000),
     publicUrl: str('PUBLIC_URL', 'http://localhost:3000').replace(/\/$/, ''),
-    dataDir: str('DATA_DIR', './data'),
-    dryRun: bool('DRY_RUN', true),
+    dataDir,
+    dryRun,
     adminToken: str('ADMIN_TOKEN'),
     logLevel: str('LOG_LEVEL', 'info'),
     mappingFile: str('MAPPING_FILE', './mapping.csv'),
@@ -121,9 +137,9 @@ export function loadConfig(): Config {
       password: optStr('JEWELY_PASSWORD'),
       totpSecret: optStr('JEWELY_TOTP_SECRET'),
       webhookUrlToken: str('JEWELY_WEBHOOK_URL_TOKEN'),
-      webSalePointId: int('JEWELY_WEB_SALE_POINT_ID'),
+      webSalePointId: idUntilGoLive('JEWELY_WEB_SALE_POINT_ID', dryRun),
       stockSalePointIds: intList('JEWELY_STOCK_SALE_POINT_IDS'),
-      operatorId: int('JEWELY_OPERATOR_ID'),
+      operatorId: idUntilGoLive('JEWELY_OPERATOR_ID', dryRun),
       saleStatus: (str('JEWELY_SALE_STATUS', 'on_hold') as SaleStatus),
       orderMode: (str('JEWELY_ORDER_MODE', 'customer_order') as OrderMode),
       orderFormat: (str('JEWELY_ORDER_FORMAT', 'products') as 'products' | 'order_entries'),
@@ -140,9 +156,10 @@ export function loadConfig(): Config {
       adminToken: optStr('SHOPIFY_ADMIN_TOKEN'),
       clientId: optStr('SHOPIFY_CLIENT_ID'),
       clientSecret: shopifyClientSecret,
+      tokenFile: `${dataDir.replace(/\/$/, '')}/shopify-token.json`,
       // Webhooks are signed with the app's client secret (or the secret shown in admin for legacy apps).
       webhookSecret: str('SHOPIFY_WEBHOOK_SECRET', shopifyClientSecret ?? ''),
-      locationId: str('SHOPIFY_LOCATION_ID'),
+      locationId: dryRun ? str('SHOPIFY_LOCATION_ID', 'unset') : str('SHOPIFY_LOCATION_ID'),
       createProducts: bool('SHOPIFY_CREATE_PRODUCTS', false),
       sizeOptionName: str('SHOPIFY_SIZE_OPTION_NAME', 'Taille'),
       sizeSkuSeparator: str('SHOPIFY_SIZE_SKU_SEPARATOR', '/'),

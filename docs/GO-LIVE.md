@@ -21,3 +21,16 @@ Sans bac à sable, la première vraie écriture dans Jewely est la seule vérifi
 
 ## 4. Rollback
 `DRY_RUN=true` + `docker compose restart connector` coupe toute écriture. Les enregistrements créés par erreur se corrigent dans Jewely (le `externalId` empêche les doublons).
+
+## Shopify authentication when the app is in another organisation than the store
+
+Custom-distribution app (created in the agency organisation, installed on a store owned by the client): the client
+credentials grant is refused with `shop_not_permitted`. Use the authorization code grant instead:
+
+1. In the Dev Dashboard, app settings: tick "Use legacy install flow" and set the redirect URL to
+   `https://<PUBLIC_URL>/auth/callback`; publish a new version.
+2. Start the connector (`DRY_RUN=true` is enough, the Jewely IDs may still be missing).
+3. Install (or uninstall then reinstall) the app on the store from its install link. Shopify redirects to
+   `/auth/callback`; the connector checks the signature, exchanges the code and stores the offline token in
+   `data/shopify-token.json` (mode 600). `/admin/status` then shows `shopifyAuth: offline token (installed)`.
+4. The app IP allowlist (Dev Dashboard) must contain the server IP.

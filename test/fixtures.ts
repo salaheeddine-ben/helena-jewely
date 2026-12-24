@@ -11,7 +11,7 @@ export function testConfig(overrides: Partial<Config['jewely']> = {}): Config {
       vatRate: 0.2, minIntervalMs: 0, ...overrides,
     },
     shopify: {
-      shop: 'helena.myshopify.com', apiVersion: '2026-10', webhookSecret: 'shh', locationId: 'gid://shopify/Location/1',
+      shop: 'helena.myshopify.com', apiVersion: '2026-10', tokenFile: '/nonexistent/shopify-token.json', webhookSecret: 'shh', locationId: 'gid://shopify/Location/1',
       createProducts: true, // the production default is false
       sizeOptionName: 'Taille', sizeSkuSeparator: '/', hideMode: 'draft',
     },

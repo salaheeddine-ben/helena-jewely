@@ -7,6 +7,7 @@ import { log } from './lib/log.ts';
 import type { Queue } from './queue.ts';
 import { extractJewelyRefs, verifyJewelySignature, verifyShopifyHmac } from './webhooks.ts';
 import { WEBHOOK_TYPES } from './jewely/types.ts';
+import { exchangeAuthorizationCode, isValidShopDomain, loadStoredToken, saveStoredToken, verifyOAuthHmac } from './shopify/auth.ts';
 
 const SHOPIFY_TOPICS: Record<string, 'order.import' | 'order.cancelled' | 'order.refund'> = {
   'orders/paid': 'order.import',
@@ -19,6 +20,8 @@ export function buildServer(cfg: Config, db: Db, queue: Queue): Server {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost');
       if (req.method === 'GET' && url.pathname === '/health') return json(res, 200, { ok: true });
+      if (req.method === 'GET' && url.pathname === '/auth/callback') return await handleShopifyInstall(res, url, cfg);
+      if (req.method === 'GET' && url.pathname === '/') return html(res, 200, 'Connecteur Helena Joy ↔ Jewely : en ligne.');
 
       if (req.method === 'POST' && url.pathname === '/webhooks/shopify') {
         return await handleShopify(req, res, cfg, db, queue);
@@ -35,6 +38,34 @@ export function buildServer(cfg: Config, db: Db, queue: Queue): Server {
       if (!res.headersSent) json(res, 500, { error: 'internal error' });
     }
   });
+}
+
+/** Shopify redirects here after the merchant installs the app (legacy install flow), with a one-time `code`. */
+async function handleShopifyInstall(res: ServerResponse, url: URL, cfg: Config) {
+  const q = url.searchParams;
+  const shop = q.get('shop');
+  const code = q.get('code');
+  if (!cfg.shopify.clientId || !cfg.shopify.clientSecret) return html(res, 500, 'SHOPIFY_CLIENT_ID / SHOPIFY_CLIENT_SECRET manquants sur le serveur.');
+  if (!verifyOAuthHmac(q, cfg.shopify.clientSecret)) {
+    log.warn('shopify install: bad HMAC');
+    return html(res, 401, 'Signature invalide.');
+  }
+  if (!isValidShopDomain(shop) || shop !== cfg.shopify.shop) {
+    log.warn('shopify install: unexpected shop', { shop });
+    return html(res, 403, 'Boutique non autorisée.');
+  }
+  const ts = Number(q.get('timestamp'));
+  if (!Number.isFinite(ts) || Math.abs(Date.now() / 1000 - ts) > 3600) return html(res, 400, 'Requête trop ancienne, relancez l\u2019installation.');
+  if (!code) return html(res, 200, 'Aucun code reçu (installation déjà gérée par Shopify). Si le jeton manque, désinstallez puis réinstallez l\u2019app.');
+  try {
+    const { accessToken, scope } = await exchangeAuthorizationCode(shop, cfg.shopify.clientId, cfg.shopify.clientSecret, code);
+    saveStoredToken(cfg.shopify.tokenFile, { shop, accessToken, scope, obtainedAt: new Date().toISOString() });
+    log.info('shopify install: offline token stored', { shop, scope });
+    html(res, 200, 'Installation terminée : le connecteur a reçu son accès à la boutique. Vous pouvez fermer cette page.');
+  } catch (err) {
+    log.error('shopify install: code exchange failed', { error: err });
+    html(res, 502, 'Échec de l\u2019échange du code avec Shopify. Voir les journaux du connecteur.');
+  }
 }
 
 async function handleShopify(req: IncomingMessage, res: ServerResponse, cfg: Config, db: Db, queue: Queue) {
@@ -92,6 +123,7 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, url: URL, 
   if (req.method === 'GET' && url.pathname === '/admin/status') {
     return json(res, 200, {
       dryRun: cfg.dryRun,
+      shopifyAuth: cfg.shopify.adminToken ? 'static token' : loadStoredToken(cfg.shopify.tokenFile) ? 'offline token (installed)' : 'none yet: install the app on the shop',
       orderMode: cfg.jewely.orderMode,
       syncProducts: cfg.sync.products,
       jobs: queue.stats(),
@@ -119,6 +151,11 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, url: URL, 
 }
 
 // ---------- utils ----------
+
+function html(res: ServerResponse, status: number, message: string) {
+  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.end(`<!doctype html><meta charset="utf-8"><title>Connecteur</title><p style="font-family:sans-serif;margin:3em">${message.replace(/[<>&]/g, '')}</p>`);
+}
 
 function readBody(req: IncomingMessage, limit = 5_000_000): Promise<Buffer> {
   return new Promise((resolve, reject) => {

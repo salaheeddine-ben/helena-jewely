@@ -36,10 +36,10 @@ if (refArg) {
   product = (await jewely.listAll<ErpProduct>('/products', { perPage: 5 }, 1))[0];
   if (!product) throw new Error('This Jewely instance has no product: pass --ref');
 }
-console.log(`Linked line: ${product.ref} (${product.model}), ${product.priceTtc} € TTC`);
+console.log(`Linked line: ${product.ref} (${product.model}), ${Number(product.priceTtc ?? 0) / 100} € TTC`);
 
 const stamp = Date.now();
-const price = Number(product.priceTtc ?? 0) || 100;
+const price = Number(product.priceTtc ?? 0) / 100 || 100; // the live API returns cents
 const shipping = 9.9;
 const order: ShopifyOrder = {
   id: stamp, // unique, so every run is a new order for Jewely (externalId shopify-<id>)

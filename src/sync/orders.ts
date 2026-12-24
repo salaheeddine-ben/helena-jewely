@@ -276,7 +276,7 @@ async function resolveLines(deps: OrderDeps, order: ShopifyOrder): Promise<Resol
     const ref = mapped ?? sku;
     const product = await findProduct(ref);
     if (!product) {
-      const why = mapped ? `réf. ${ref} introuvable dans Jewely` : skuMap.has(sku) ? `SKU ${sku} : couleur non reconnue dans le mapping` : `SKU ${sku} absent du mapping`;
+      const why = mapped ? `réf. ${ref} introuvable dans Jewely` : skuMap.has(sku) ? `SKU ${sku} : couleur non reconnue dans le mapping` : /^(HJ|MS)[A-Z0-9]*\d{3,}$/i.test(sku) ? `réf. ${sku} pas encore dans l'ERP : créer le produit dans Jewely` : `SKU ${sku} absent du mapping`;
       out.push({ line, size: null, picked: [], backorderQty: 0, manual: why });
       continue;
     }

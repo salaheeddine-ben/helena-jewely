@@ -38,7 +38,7 @@ const name = arg.startsWith('#') ? arg : `#${arg}`;
 const d: any = await shopify.graphql(`query($q: String!) { orders(first: 1, query: $q) { nodes {
   id legacyResourceId name number email processedAt createdAt currencyCode note
   totalPriceSet { shopMoney { amount } }
-  customer { firstName lastName email phone }
+  phone
   billingAddress { firstName lastName company address1 address2 city zip countryCodeV2 phone }
   shippingAddress { firstName lastName company address1 address2 city zip countryCodeV2 phone }
   lineItems(first: 100) { nodes { id sku title variantTitle quantity originalUnitPriceSet { shopMoney { amount } } totalDiscountSet { shopMoney { amount } } taxLines { rate } } }
@@ -51,7 +51,8 @@ const order: ShopifyOrder = {
   id: Number(o.legacyResourceId), order_number: Number(o.number), admin_graphql_api_id: o.id, name: o.name,
   email: o.email, processed_at: o.processedAt, created_at: o.createdAt, currency: o.currencyCode, total_price: money(o.totalPriceSet),
   note: o.note,
-  customer: o.customer ? { first_name: o.customer.firstName, last_name: o.customer.lastName, email: o.customer.email, phone: o.customer.phone } : null,
+  // The GraphQL `customer` field needs read_customers (the webhook payload carries it without): rebuilt from the billing address.
+  customer: { first_name: o.billingAddress?.firstName ?? o.shippingAddress?.firstName, last_name: o.billingAddress?.lastName ?? o.shippingAddress?.lastName, email: o.email, phone: o.phone ?? o.billingAddress?.phone },
   billing_address: addr(o.billingAddress), shipping_address: addr(o.shippingAddress),
   line_items: o.lineItems.nodes.map((l: any) => ({
     id: Number(String(l.id).split('/').pop()), sku: l.sku, title: l.title, variant_title: l.variantTitle, quantity: l.quantity,

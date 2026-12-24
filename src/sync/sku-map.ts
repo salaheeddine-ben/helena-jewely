@@ -172,8 +172,14 @@ export function refForLine(map: SkuMap, sku: string, variantTitle: string | null
   const entries = map.get(sku.trim());
   if (!entries?.length) return null;
   const refs = new Set(entries.map((e) => e.ref));
-  if (refs.size === 1) return entries[0].ref;
   const parts = (variantTitle ?? '').split(' / ').map(normText);
+  if (refs.size === 1) {
+    // Shopify reuses SKUs across metals: a line in another metal than the linked one must not take this ref.
+    const metals = [...Object.values(METAL_COLOURS), 'argent'];
+    const ordered = parts.find((p) => metals.some((m) => p === m || p.startsWith(`${m} `)));
+    const linked = entries.map((e) => normText(e.variant)).filter(Boolean);
+    return ordered && linked.length && !linked.includes(ordered) ? null : entries[0].ref;
+  }
   const byColour = new Set(entries.filter((e) => e.variant && parts.includes(normText(e.variant))).map((e) => e.ref));
   return byColour.size === 1 ? [...byColour][0] : null;
 }

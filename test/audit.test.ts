@@ -13,6 +13,7 @@ import { Queue } from '../src/queue.ts';
 import { buildServer } from '../src/server.ts';
 import { saveStoredToken } from '../src/shopify/auth.ts';
 import { buildPayments, handleCancelledOrder, importOrder, type ShopifyOrder } from '../src/sync/orders.ts';
+import { refForLine } from '../src/sync/sku-map.ts';
 import { vatFor } from '../src/sync/vat.ts';
 import { testConfig } from './fixtures.ts';
 
@@ -105,4 +106,11 @@ test('H: an order cancelled before its import is not created in Jewely', async (
 
 test('I: Monaco is French VAT territory', () => {
   assert.deepEqual(vatFor('MC', 0.2), { vat: { sluggyName: 'taux-normal' }, export: false });
+});
+
+test('J: a SKU linked for one metal only is not used for another metal', () => {
+  const map = new Map([['S', [{ ref: 'HJ-PG', variant: 'Or rose' }]]]);
+  assert.equal(refForLine(map, 'S', 'Or rose / 52'), 'HJ-PG');
+  assert.equal(refForLine(map, 'S', '52'), 'HJ-PG');
+  assert.equal(refForLine(map, 'S', 'Or jaune / 52'), null);
 });

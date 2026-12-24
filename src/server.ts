@@ -2,7 +2,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import type { Config } from './config.ts';
-import { type Db, markEventSeen, saveWebhookSample } from './db.ts';
+import { type Db, eventSeen, markEventSeen, saveWebhookSample } from './db.ts';
 import { log } from './lib/log.ts';
 import type { Queue } from './queue.ts';
 import { extractJewelyRefs, verifyJewelySignature, verifyShopifyHmac } from './webhooks.ts';
@@ -20,6 +20,11 @@ export function buildServer(cfg: Config, db: Db, queue: Queue): Server {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost');
       if (req.method === 'GET' && url.pathname === '/health') return json(res, 200, { ok: true });
+      // For an external uptime monitor: 503 when a job is dead or keeps failing (Jewely down, token revoked...). No details here.
+      if (req.method === 'GET' && url.pathname === '/health/jobs') {
+        const stuck = queue.stuckCount();
+        return json(res, stuck ? 503 : 200, { ok: !stuck });
+      }
       if (req.method === 'GET' && url.pathname === '/auth/callback') return await handleShopifyInstall(res, url, cfg);
       if (req.method === 'GET' && url.pathname === '/') return handleAppUrl(res, url, cfg);
 
@@ -43,7 +48,8 @@ export function buildServer(cfg: Config, db: Db, queue: Queue): Server {
 /**
  * App URL. With the legacy install flow, Shopify sends the merchant here first (signed query: shop, hmac, timestamp, no code):
  * the app must start the OAuth authorization itself by redirecting to the shop's /admin/oauth/authorize.
- * Opened without a signed query (or once the token is stored) it only shows the status line.
+ * This also runs when a token is already stored: after an uninstall that token is dead and a reinstall must replace it.
+ * Opened without a signed query it only shows the status line.
  */
 function handleAppUrl(res: ServerResponse, url: URL, cfg: Config) {
   const q = url.searchParams;
@@ -53,8 +59,6 @@ function handleAppUrl(res: ServerResponse, url: URL, cfg: Config) {
   if (!clientId || !clientSecret) return html(res, 500, 'SHOPIFY_CLIENT_ID / SHOPIFY_CLIENT_SECRET manquants sur le serveur.');
   if (!verifyOAuthHmac(q, clientSecret)) return html(res, 401, 'Signature invalide.');
   if (!isValidShopDomain(shop) || shop !== cfg.shopify.shop) return html(res, 403, 'Boutique non autorisée.');
-  const stored = loadStoredToken(cfg.shopify.tokenFile);
-  if (stored && stored.shop === shop) return html(res, 200, 'Connecteur Helena Joy ↔ Jewely : en ligne, accès Shopify déjà enregistré.');
   const target = authorizeUrl(shop, clientId, cfg.shopify.scopes, `${cfg.publicUrl}/auth/callback`, makeOAuthState(clientSecret, shop));
   log.info('shopify install: redirecting to authorize', { shop });
   res.writeHead(302, { Location: target });
@@ -101,12 +105,14 @@ async function handleShopify(req: IncomingMessage, res: ServerResponse, cfg: Con
   }
   const topic = header(req, 'x-shopify-topic') ?? '';
   const eventId = header(req, 'x-shopify-event-id') ?? header(req, 'x-shopify-webhook-id');
-  if (eventId && !markEventSeen(db, 'shopify', eventId)) return json(res, 200, { duplicate: true });
+  if (eventId && eventSeen(db, 'shopify', eventId)) return json(res, 200, { duplicate: true });
 
   const kind = SHOPIFY_TOPICS[topic];
   if (!kind) return json(res, 200, { ignored: topic });
   const payload = JSON.parse(raw.toString('utf8'));
   queue.enqueue(kind, kind === 'order.refund' ? { refund: payload } : { order: payload }, { dedupeKey: `${kind}:${payload.id}` });
+  // Marked only once queued: if queuing fails we answer 500 and Shopify's next attempt is accepted.
+  if (eventId) markEventSeen(db, 'shopify', eventId);
   log.info('shopify webhook queued', { topic, order: payload.name ?? payload.order_id });
   json(res, 200, { queued: true });
 }

@@ -17,7 +17,7 @@ export interface App {
 }
 
 export function createApp(cfg: Config = loadConfig()): App {
-  const db = openDb(cfg.dataDir);
+  const db = openDb(cfg.dataDir, cfg.dryRun);
   const jewely = new JewelyClient(cfg.jewely, cfg.dryRun);
   const shopify = new ShopifyClient(cfg.shopify, cfg.dryRun);
 

@@ -14,8 +14,9 @@ export class JewelyHttpError extends Error {
     super(`Jewely ${method} ${path} -> HTTP ${status}: ${JSON.stringify(body).slice(0, 800)}`);
     this.status = status;
     this.body = body;
-    // Validation errors and missing resources won't fix themselves when retried.
-    this.permanent = [400, 401, 403, 404, 422].includes(status); // 401/403: token or permission to fix on the Jewely side (spec 15)
+    // Validation errors and missing resources won't fix themselves when retried. 401/403 (token revoked, IP) do, once
+    // Jewely fixes them: the order waits in the queue, and /health/jobs raises the alert (Jewely itself can't be notified then).
+    this.permanent = [400, 404, 422].includes(status);
   }
 }
 
@@ -121,7 +122,7 @@ export class JewelyClient {
   /** Writes are skipped and only logged when DRY_RUN=true. */
   async write<T = unknown>(method: 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<T | null> {
     if (this.dryRun) {
-      log.info('jewely: DRY_RUN, write skipped', { method, path, body });
+      log.info('jewely: DRY_RUN, write skipped', { method, path, body: path === '/contacts' ? maskPersonal(body) : body });
       return null;
     }
     return (await this.raw(method, path, undefined, body)) as T;
@@ -202,6 +203,13 @@ export class JewelyClient {
   updateWebhook(id: number, body: { name: string; type: WebhookType; endpoint: string; method: 'post'; headers?: unknown[]; params?: unknown[] }) {
     return this.write<unknown>('PUT', `/webhooks/${id}`, body);
   }
+}
+
+/** Keeps the shape of a value but hides it: contact details must not end up in the logs. */
+function maskPersonal(v: unknown, key = ''): unknown {
+  if (Array.isArray(v)) return v.map((x) => maskPersonal(x, key));
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, maskPersonal(x, k)]));
+  return typeof v === 'string' && ['name', 'surname', 'email', 'street', 'number'].includes(key) ? `${v.slice(0, 2)}***` : v;
 }
 
 export function extractToken(body: unknown): string {

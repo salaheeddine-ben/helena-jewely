@@ -16,7 +16,11 @@ export interface Job {
 
 export type Handler = (payload: any, job: Job) => Promise<void>;
 
-const MAX_ATTEMPTS = 8;
+const MAX_ATTEMPTS = 8; // about 1 hour
+const MAX_ATTEMPTS_ORDERS = 72; // about 2.5 days: an order must survive a long Jewely outage or a revoked token
+const maxAttempts = (type: JobType) => (type.startsWith('order.') ? MAX_ATTEMPTS_ORDERS : MAX_ATTEMPTS);
+/** From this many failures on (about 15 minutes) a job is reported as stuck by /health/jobs. */
+const STUCK_ATTEMPTS = 5;
 
 export class Queue {
   private handlers = new Map<JobType, Handler>();
@@ -48,6 +52,10 @@ export class Queue {
   stats(): Record<string, number> {
     const rows = this.db.prepare('SELECT status, COUNT(*) AS n FROM jobs GROUP BY status').all() as { status: string; n: number }[];
     return Object.fromEntries(rows.map((r) => [r.status, Number(r.n)]));
+  }
+
+  stuckCount(): number {
+    return Number((this.db.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE status = 'dead' OR (status IN ('pending', 'running') AND attempts >= ?)`).get(STUCK_ATTEMPTS) as { n: number }).n);
   }
 
   deadJobs(limit = 50): unknown[] {
@@ -97,12 +105,12 @@ export class Queue {
     try {
       if (!handler) throw new Error(`No handler for job type ${job.type}`);
       await handler(JSON.parse(job.payload), job);
-      this.db.prepare(`UPDATE jobs SET status = 'done', attempts = attempts + 1, last_error = NULL, updated_at = ? WHERE id = ?`)
+      this.db.prepare(`UPDATE jobs SET status = 'done', payload = '{}', attempts = attempts + 1, last_error = NULL, updated_at = ? WHERE id = ?`)
         .run(Date.now(), job.id);
     } catch (err) {
       const attempts = job.attempts + 1;
       const message = err instanceof Error ? err.message : String(err);
-      const dead = attempts >= MAX_ATTEMPTS || (err as { permanent?: boolean })?.permanent === true;
+      const dead = attempts >= maxAttempts(job.type) || (err as { permanent?: boolean })?.permanent === true;
       const backoff = Math.min(60 * 60_000, 30_000 * 2 ** (attempts - 1)); // 30 s, 1 min, 2 min, ... capped at 1 h
       log[dead ? 'error' : 'warn']('job failed', { jobId: job.id, type: job.type, key: job.dedupe_key, attempts, dead, error: message });
       // A job can't go back to "pending" while another pending job holds its dedupe key, so free the key when it does.

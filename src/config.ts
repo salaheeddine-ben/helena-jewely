@@ -109,10 +109,6 @@ export interface Config {
   };
 }
 
-/**
- * IDs that `npm run discover` prints. While DRY_RUN=true they may be missing (placeholder 0, nothing is written to the ERP),
- * so the server can already run to receive the Shopify install callback. With DRY_RUN=false they are required.
- */
 /** "shopify_payments=3,paypal=9" -> { shopify_payments: 3, paypal: 9 } */
 export function normGateway(g: string): string {
   return g.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
@@ -128,6 +124,10 @@ function paymentMap(raw: string | undefined): Record<string, number> {
   return out;
 }
 
+/**
+ * IDs that `npm run discover` prints. While DRY_RUN=true they may be missing (placeholder 0, nothing is written to the ERP),
+ * so the server can already run to receive the Shopify install callback. With DRY_RUN=false they are required.
+ */
 function idUntilGoLive(name: string, dryRun: boolean): number {
   if (dryRun && optStr(name) === undefined) {
     process.stderr.write(`config: ${name} is not set, using a placeholder because DRY_RUN=true (required before going live)\n`);

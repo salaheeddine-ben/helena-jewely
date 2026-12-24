@@ -15,12 +15,12 @@ Sans bac à sable, la première vraie écriture dans Jewely est la seule vérifi
 
 ## 3. Paliers
 1. **Lecture seule** (`DRY_RUN=true`) : `npm run discover` puis une vraie commande Shopify. Le log montre les corps qui seraient envoyés : vérifier les montants (centimes / euros), la TVA, le `externalId` `#numéro`.
-2. **Webhooks Shopify** : `npm run setup:webhooks` (avec `DRY_RUN=false` seulement à l'étape suivante).
-3. **Première écriture réelle** : `DRY_RUN=false`, une seule commande de test d'un petit montant. Contrôler dans Jewely : client, paiement (montant exact), commande client, statut « à traiter ». Si Jewely refuse la commande (422), passer `JEWELY_ORDER_FORMAT=order_entries`.
-4. **Régime normal** : surveiller `GET /admin/status` (Bearer `ADMIN_TOKEN`) les premiers jours ; jobs en échec → `POST /admin/retry-dead`.
+2. **Rejeu** : `npm run replay-order -- "#1418"` passe une vraie commande dans l'import sans rien écrire (le dry-run a sa propre base, `connector-dryrun.sqlite`).
+3. **Première écriture réelle** : `DRY_RUN=false`, `docker compose up -d connector`, puis `npm run setup:webhooks` (en dry-run il ne crée rien). À partir de là, toute commande payée part dans Jewely. Une seule commande de test d'un petit montant. Contrôler dans Jewely : client, paiement (montant exact), commande client, statut « à traiter ». Si Jewely refuse la commande (422), passer `JEWELY_ORDER_FORMAT=order_entries`.
+4. **Régime normal** : surveiller `GET /admin/status` (Bearer `ADMIN_TOKEN`) les premiers jours ; jobs en échec → `POST /admin/retry-dead`. Brancher une surveillance externe sur `/health/jobs` (503 = commande bloquée).
 
 ## 4. Rollback
-`DRY_RUN=true` + `docker compose restart connector` coupe toute écriture. Les enregistrements créés par erreur se corrigent dans Jewely (le `externalId` empêche les doublons).
+`DRY_RUN=true` dans `.env`, puis `docker compose up -d connector`, coupe toute écriture. **Pas `restart`** : il ne relit pas `.env`. Les enregistrements créés par erreur se corrigent dans Jewely (le `externalId` empêche les doublons).
 
 ## Shopify authentication when the app is in another organisation than the store
 

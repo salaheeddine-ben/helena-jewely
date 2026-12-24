@@ -17,7 +17,7 @@ export interface VatDecision { vat: VatRef; export: boolean }
 /** `rate` = tax_lines[].rate of the line (fraction, 0.2 = 20 %), undefined when Shopify sent no tax line. */
 export function vatFor(countryCode: string | null | undefined, rate: number | undefined): VatDecision {
   const cc = (countryCode ?? 'FR').toUpperCase();
-  if (cc === 'FR') return { vat: { sluggyName: 'taux-normal' }, export: false };
+  if (cc === 'FR' || cc === 'MC') return { vat: { sluggyName: 'taux-normal' }, export: false };
   const slug = EU_VAT_SLUGS[cc];
   if (slug) {
     if (rate && rate > 0) return { vat: { sluggyName: `tva-${slug}`, value: rate }, export: false };

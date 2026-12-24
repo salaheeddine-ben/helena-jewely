@@ -6,9 +6,10 @@ import { join } from 'node:path';
 
 export type Db = DatabaseSync;
 
-export function openDb(dataDir: string): Db {
+/** The dry run has its own file: an order simulated there must not count as already processed once live. */
+export function openDb(dataDir: string, dryRun = false): Db {
   mkdirSync(dataDir, { recursive: true });
-  const db = new DatabaseSync(join(dataDir, 'connector.sqlite'));
+  const db = new DatabaseSync(join(dataDir, dryRun ? 'connector-dryrun.sqlite' : 'connector.sqlite'));
   migrate(db);
   return db;
 }
@@ -110,6 +111,10 @@ export function kvGet(db: Db, key: string): string | undefined {
 
 export function kvSet(db: Db, key: string, value: string): void {
   db.prepare('INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
+}
+
+export function eventSeen(db: Db, source: string, eventId: string): boolean {
+  return !!db.prepare('SELECT 1 FROM webhook_events WHERE source = ? AND event_id = ?').get(source, eventId);
 }
 
 /** Returns true the first time an event id is seen (webhook de-duplication). */

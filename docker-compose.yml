@@ -5,6 +5,9 @@ services:
     build: .
     restart: unless-stopped
     env_file: .env
+    logging: &logging
+      driver: json-file
+      options: { max-size: 10m, max-file: '5' }
     environment:
       DATA_DIR: /app/data
       MAPPING_FILE: /app/mapping.csv
@@ -19,7 +22,8 @@ services:
     ports:
       - "80:80"
       - "443:443"
-    command: caddy reverse-proxy --from ${CONNECTOR_DOMAIN:-sync.helenajoy.example} --to connector:3000
+    logging: *logging
+    command: caddy reverse-proxy --from ${CONNECTOR_DOMAIN:?set CONNECTOR_DOMAIN in .env} --to connector:3000
     volumes:
       - caddy-data:/data
     depends_on:

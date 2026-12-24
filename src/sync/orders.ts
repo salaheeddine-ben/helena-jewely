@@ -84,18 +84,18 @@ export async function importOrder(deps: OrderDeps, order: ShopifyOrder): Promise
   const saleLines = resolved.filter((r) => r.picked.length > 0);
 
   // 3. Payments first: one per successful Shopify transaction, unique `ref` (idempotent), their ids feed the documents
-  let payments: { id: number | null; cents: number }[] = link?.erp_payments ? JSON.parse(link.erp_payments) : [];
+  let payments: { id: number | null; cents: number; ref?: string }[] = link?.erp_payments ? JSON.parse(link.erp_payments) : [];
   let paymentWarning: string | null = null;
-  if (!link?.erp_payments && (cfg.jewely.paymentOptionId || Object.keys(cfg.jewely.paymentOptionMap).length)) {
+  if (link?.status !== 'partial' && (cfg.jewely.paymentOptionId || Object.keys(cfg.jewely.paymentOptionMap).length)) {
     const txs = order.admin_graphql_api_id ? await deps.shopify.orderTransactions(order.admin_graphql_api_id) : [];
     const built = buildPayments(order, txs, customer, cfg);
     paymentWarning = built.warning;
-    payments = [];
     for (const body of built.bodies) {
+      if (payments.some((p) => p.ref === body.payment.ref)) continue; // recorded by an earlier attempt
       const res = await jewely.createPayment(body.payment);
-      payments.push({ id: extractId(res), cents: body.cents });
+      payments = [...payments, { id: extractId(res), cents: body.cents, ref: body.payment.ref ?? undefined }];
+      upsertOrderLink(db, { shopify_order_id: orderId, status: 'pending', erp_payments: JSON.stringify(payments), erp_payment_id: payments[0].id });
     }
-    upsertOrderLink(db, { shopify_order_id: orderId, status: 'pending', erp_payments: JSON.stringify(payments), erp_payment_id: payments[0]?.id ?? null });
   }
   const usable = payments.filter((p): p is { id: number; cents: number } => p.id !== null);
   const paymentId = payments[0]?.id ?? null;
@@ -176,8 +176,9 @@ export async function handleCancelledOrder(deps: OrderDeps, order: ShopifyOrder)
   const link = getOrderLink(deps.db, orderId);
   const refs = releaseHoldsForOrder(deps.db, orderId);
   if (deps.cfg.sync.products) refs.forEach((ref) => deps.queue.enqueue('product.sync', { ref }, { dedupeKey: `product:${ref}` }));
+  // Recorded even when the order isn't imported yet, so a late import doesn't create it.
+  upsertOrderLink(deps.db, { shopify_order_id: orderId, shopify_order_name: order.name, status: 'cancelled' });
   if (!link) return;
-  upsertOrderLink(deps.db, { shopify_order_id: orderId, status: 'cancelled' });
   await deps.jewely.notify({
     roles: deps.cfg.jewely.notifyRoles,
     salePointId: deps.cfg.jewely.webSalePointId,
@@ -431,13 +432,14 @@ export function paymentOptionFor(cfg: Config, gateway: string | null, orderName:
 }
 
 /**
- * One Jewely payment per successful Shopify transaction (spec 11). Only kind=sale and status=success count.
+ * One Jewely payment per successful Shopify transaction (spec 11). Only status=success and kind=sale count, or
+ * kind=capture when the shop authorizes first (an authorization alone is not money received; a payment is never both).
  * Amount in the customer's currency with the rate Shopify applied (spec 11.2); `ref` = shopify_tx_<id> is the idempotence key.
  */
 export function buildPayments(order: ShopifyOrder, txs: ShopifyTransaction[], customer: CustomerRef, cfg: Config):
   { bodies: { payment: CreatePaymentBody; cents: number }[]; warning: string | null } {
   const date = order.processed_at ?? order.created_at;
-  const sales = txs.filter((t) => t.kind.toLowerCase() === 'sale' && t.status.toLowerCase() === 'success');
+  const sales = txs.filter((t) => ['sale', 'capture'].includes(t.kind.toLowerCase()) && t.status.toLowerCase() === 'success');
   const bodies = sales.map((t) => {
     const shop = parseMoney(t.shop.amount) ?? 0;
     const presented = parseMoney(t.presentment.amount) ?? 0;

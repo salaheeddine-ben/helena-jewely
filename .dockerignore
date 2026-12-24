@@ -1,0 +1,5 @@
+.git
+.env*
+data
+samples
+node_modules

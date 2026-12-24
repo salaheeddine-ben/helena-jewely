@@ -4,7 +4,7 @@ import { mkdtempSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { isValidShopDomain, loadStoredToken, saveStoredToken, verifyOAuthHmac } from '../src/shopify/auth.ts';
+import { authorizeUrl, isValidShopDomain, loadStoredToken, makeOAuthState, saveStoredToken, verifyOAuthHmac, verifyOAuthState } from '../src/shopify/auth.ts';
 
 const secret = 'shpss_test_secret';
 function signed(params: Record<string, string>): URLSearchParams {
@@ -40,4 +40,23 @@ test('stored token round trip, file readable by its owner only', () => {
   saveStoredToken(file, { shop: 'helena-joy.myshopify.com', accessToken: 'shpat_x', scope: 'read_orders', obtainedAt: 'now' });
   assert.equal(loadStoredToken(file)?.accessToken, 'shpat_x');
   assert.equal(statSync(file).mode & 0o077, 0);
+});
+
+test('oauth state: bound to the shop, expires after 15 minutes', () => {
+  const now = 1_800_000_000;
+  const st = makeOAuthState(secret, 'helena-joy.myshopify.com', now);
+  assert.equal(verifyOAuthState(st, secret, 'helena-joy.myshopify.com', now + 60), true);
+  assert.equal(verifyOAuthState(st, secret, 'other.myshopify.com', now + 60), false);
+  assert.equal(verifyOAuthState(st, 'wrong', 'helena-joy.myshopify.com', now + 60), false);
+  assert.equal(verifyOAuthState(st, secret, 'helena-joy.myshopify.com', now + 901), false);
+  assert.equal(verifyOAuthState(null, secret, 'helena-joy.myshopify.com', now), false);
+});
+
+test('authorize url carries client id, scopes, redirect and state', () => {
+  const u = new URL(authorizeUrl('helena-joy.myshopify.com', 'cid', 'read_orders,write_orders', 'https://c.test/auth/callback', 's1.abc'));
+  assert.equal(u.origin + u.pathname, 'https://helena-joy.myshopify.com/admin/oauth/authorize');
+  assert.equal(u.searchParams.get('client_id'), 'cid');
+  assert.equal(u.searchParams.get('scope'), 'read_orders,write_orders');
+  assert.equal(u.searchParams.get('redirect_uri'), 'https://c.test/auth/callback');
+  assert.equal(u.searchParams.get('state'), 's1.abc');
 });

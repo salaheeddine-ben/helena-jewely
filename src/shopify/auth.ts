@@ -63,3 +63,25 @@ export async function exchangeAuthorizationCode(
   if (!body.access_token) throw new Error('Shopify code exchange: no access_token in the response');
   return { accessToken: body.access_token, scope: body.scope ?? '' };
 }
+
+/** Stateless OAuth `state`: "<unix seconds>.<hmac>", bound to the shop, valid 15 minutes. */
+export function makeOAuthState(secret: string, shop: string, nowSec = Math.floor(Date.now() / 1000)): string {
+  const mac = createHmac('sha256', secret).update(`state:${shop}:${nowSec}`).digest('hex');
+  return `${nowSec}.${mac}`;
+}
+
+export function verifyOAuthState(state: string | null, secret: string, shop: string, nowSec = Math.floor(Date.now() / 1000)): boolean {
+  if (!state) return false;
+  const [ts, mac] = state.split('.');
+  const t = Number(ts);
+  if (!mac || !Number.isFinite(t) || nowSec - t > 900 || t - nowSec > 60) return false;
+  const expected = createHmac('sha256', secret).update(`state:${shop}:${t}`).digest('hex');
+  const a = Buffer.from(expected);
+  const b = Buffer.from(mac);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export function authorizeUrl(shop: string, clientId: string, scopes: string, redirectUri: string, state: string): string {
+  const q = new URLSearchParams({ client_id: clientId, scope: scopes, redirect_uri: redirectUri, state });
+  return `https://${shop}/admin/oauth/authorize?${q.toString()}`;
+}

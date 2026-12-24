@@ -30,7 +30,8 @@ credentials grant is refused with `shop_not_permitted`. Use the authorization co
 1. In the Dev Dashboard, app settings: tick "Use legacy install flow" and set the redirect URL to
    `https://<PUBLIC_URL>/auth/callback`; publish a new version.
 2. Start the connector (`DRY_RUN=true` is enough, the Jewely IDs may still be missing).
-3. Install (or uninstall then reinstall) the app on the store from its install link. Shopify redirects to
-   `/auth/callback`; the connector checks the signature, exchanges the code and stores the offline token in
+3. Install (or uninstall then reinstall) the app on the store from its install link. Shopify first opens the App URL (`/`),
+   where the connector starts the OAuth authorization (redirect to the shop's `/admin/oauth/authorize`); after the merchant
+   approves, Shopify redirects to `/auth/callback`; the connector checks the signature, exchanges the code and stores the offline token in
    `data/shopify-token.json` (mode 600). `/admin/status` then shows `shopifyAuth: offline token (installed)`.
 4. The app IP allowlist (Dev Dashboard) must contain the server IP.

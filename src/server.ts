@@ -7,7 +7,7 @@ import { log } from './lib/log.ts';
 import type { Queue } from './queue.ts';
 import { extractJewelyRefs, verifyJewelySignature, verifyShopifyHmac } from './webhooks.ts';
 import { WEBHOOK_TYPES } from './jewely/types.ts';
-import { exchangeAuthorizationCode, isValidShopDomain, loadStoredToken, saveStoredToken, verifyOAuthHmac } from './shopify/auth.ts';
+import { authorizeUrl, exchangeAuthorizationCode, isValidShopDomain, loadStoredToken, makeOAuthState, saveStoredToken, verifyOAuthHmac, verifyOAuthState } from './shopify/auth.ts';
 
 const SHOPIFY_TOPICS: Record<string, 'order.import' | 'order.cancelled' | 'order.refund'> = {
   'orders/paid': 'order.import',
@@ -21,7 +21,7 @@ export function buildServer(cfg: Config, db: Db, queue: Queue): Server {
       const url = new URL(req.url ?? '/', 'http://localhost');
       if (req.method === 'GET' && url.pathname === '/health') return json(res, 200, { ok: true });
       if (req.method === 'GET' && url.pathname === '/auth/callback') return await handleShopifyInstall(res, url, cfg);
-      if (req.method === 'GET' && url.pathname === '/') return html(res, 200, 'Connecteur Helena Joy ↔ Jewely : en ligne.');
+      if (req.method === 'GET' && url.pathname === '/') return handleAppUrl(res, url, cfg);
 
       if (req.method === 'POST' && url.pathname === '/webhooks/shopify') {
         return await handleShopify(req, res, cfg, db, queue);
@@ -40,7 +40,28 @@ export function buildServer(cfg: Config, db: Db, queue: Queue): Server {
   });
 }
 
-/** Shopify redirects here after the merchant installs the app (legacy install flow), with a one-time `code`. */
+/**
+ * App URL. With the legacy install flow, Shopify sends the merchant here first (signed query: shop, hmac, timestamp, no code):
+ * the app must start the OAuth authorization itself by redirecting to the shop's /admin/oauth/authorize.
+ * Opened without a signed query (or once the token is stored) it only shows the status line.
+ */
+function handleAppUrl(res: ServerResponse, url: URL, cfg: Config) {
+  const q = url.searchParams;
+  const shop = q.get('shop');
+  if (!shop || !q.get('hmac')) return html(res, 200, 'Connecteur Helena Joy ↔ Jewely : en ligne.');
+  const { clientId, clientSecret } = cfg.shopify;
+  if (!clientId || !clientSecret) return html(res, 500, 'SHOPIFY_CLIENT_ID / SHOPIFY_CLIENT_SECRET manquants sur le serveur.');
+  if (!verifyOAuthHmac(q, clientSecret)) return html(res, 401, 'Signature invalide.');
+  if (!isValidShopDomain(shop) || shop !== cfg.shopify.shop) return html(res, 403, 'Boutique non autorisée.');
+  const stored = loadStoredToken(cfg.shopify.tokenFile);
+  if (stored && stored.shop === shop) return html(res, 200, 'Connecteur Helena Joy ↔ Jewely : en ligne, accès Shopify déjà enregistré.');
+  const target = authorizeUrl(shop, clientId, cfg.shopify.scopes, `${cfg.publicUrl}/auth/callback`, makeOAuthState(clientSecret, shop));
+  log.info('shopify install: redirecting to authorize', { shop });
+  res.writeHead(302, { Location: target });
+  res.end();
+}
+
+/** Shopify redirects here after the merchant approves the app (legacy install flow), with a one-time `code`. */
 async function handleShopifyInstall(res: ServerResponse, url: URL, cfg: Config) {
   const q = url.searchParams;
   const shop = q.get('shop');
@@ -56,6 +77,10 @@ async function handleShopifyInstall(res: ServerResponse, url: URL, cfg: Config) 
   }
   const ts = Number(q.get('timestamp'));
   if (!Number.isFinite(ts) || Math.abs(Date.now() / 1000 - ts) > 3600) return html(res, 400, 'Requête trop ancienne, relancez l\u2019installation.');
+  if (code && !verifyOAuthState(q.get('state'), cfg.shopify.clientSecret, shop)) {
+    log.warn('shopify install: bad or expired state');
+    return html(res, 400, 'Session d\u2019installation expirée ou invalide, relancez l\u2019installation.');
+  }
   if (!code) return html(res, 200, 'Aucun code reçu (installation déjà gérée par Shopify). Si le jeton manque, désinstallez puis réinstallez l\u2019app.');
   try {
     const { accessToken, scope } = await exchangeAuthorizationCode(shop, cfg.shopify.clientId, cfg.shopify.clientSecret, code);

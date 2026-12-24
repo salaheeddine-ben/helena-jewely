@@ -88,6 +88,8 @@ export interface Config {
     clientSecret?: string;
     /** Offline token obtained at install time (authorization code grant), kept in the data directory. */
     tokenFile: string;
+    /** Scopes requested when the app asks for authorization (must match the app version's scopes). */
+    scopes: string;
     webhookSecret: string;
     locationId: string;
     createProducts: boolean;
@@ -157,6 +159,7 @@ export function loadConfig(): Config {
       clientId: optStr('SHOPIFY_CLIENT_ID'),
       clientSecret: shopifyClientSecret,
       tokenFile: `${dataDir.replace(/\/$/, '')}/shopify-token.json`,
+      scopes: str('SHOPIFY_SCOPES', 'read_products,write_products,read_inventory,write_inventory,read_orders,write_orders,read_locations'),
       // Webhooks are signed with the app's client secret (or the secret shown in admin for legacy apps).
       webhookSecret: str('SHOPIFY_WEBHOOK_SECRET', shopifyClientSecret ?? ''),
       locationId: dryRun ? str('SHOPIFY_LOCATION_ID', 'unset') : str('SHOPIFY_LOCATION_ID'),

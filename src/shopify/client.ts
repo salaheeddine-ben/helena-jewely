@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import type { Config } from '../config.ts';
 import { log } from '../lib/log.ts';
 import { sleep } from '../lib/util.ts';
-import { loadStoredToken } from './auth.ts';
+import { loadStoredToken, migrateToExpiring, refreshAccessToken, saveStoredToken, type StoredShopifyToken, type TokenResponse } from './auth.ts';
 import type { CatalogVariant } from '../sync/sku-map.ts';
 
 export interface ShopifyTransaction {
@@ -36,7 +36,7 @@ export class ShopifyClient {
   private async accessToken(): Promise<string> {
     if (this.cfg.adminToken) return this.cfg.adminToken;
     const stored = loadStoredToken(this.cfg.tokenFile);
-    if (stored && stored.shop === this.cfg.shop) return stored.accessToken;
+    if (stored && stored.shop === this.cfg.shop) return this.storedAccessToken(stored);
     if (this.token && Date.now() < this.tokenExpiresAt - 60_000) return this.token;
     if (!this.cfg.clientId || !this.cfg.clientSecret) {
       throw new Error('Shopify auth: no token yet. Install the app on the shop (it calls /auth/callback), or set SHOPIFY_ADMIN_TOKEN, or SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SECRET');
@@ -51,6 +51,32 @@ export class ShopifyClient {
     this.token = body.access_token;
     this.tokenExpiresAt = Date.now() + body.expires_in * 1000;
     return this.token;
+  }
+
+  private renewing?: Promise<string>;
+
+  /** Expiring offline token: renewed 2 minutes before it ends (the refresh token rotates, so only one renewal at a time). */
+  private async storedAccessToken(stored: StoredShopifyToken): Promise<string> {
+    const fresh = stored.expiresAt && Date.parse(stored.expiresAt) - Date.now() > 120_000;
+    if (fresh) return stored.accessToken;
+    this.renewing ??= this.renew(stored).finally(() => { this.renewing = undefined; });
+    return this.renewing;
+  }
+
+  private async renew(stored: StoredShopifyToken): Promise<string> {
+    const { clientId, clientSecret, shop } = this.cfg;
+    if (!clientId || !clientSecret) throw new ShopifyError('Shopify token renewal needs SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET', true);
+    let t: TokenResponse;
+    if (stored.refreshToken) {
+      if (stored.refreshExpiresAt && Date.parse(stored.refreshExpiresAt) < Date.now()) {
+        throw new ShopifyError('Shopify refresh token expired: reinstall the app on the shop.', true);
+      }
+      t = await refreshAccessToken(shop, clientId, clientSecret, stored.refreshToken);
+    } else {
+      t = await migrateToExpiring(shop, clientId, clientSecret, stored.accessToken); // legacy non-expiring token
+    }
+    saveStoredToken(this.cfg.tokenFile, { shop, ...t, obtainedAt: new Date().toISOString() });
+    return t.accessToken;
   }
 
   /** Runs a GraphQL operation. It retries on throttling and 5xx, and turns top-level `errors` into exceptions. */
@@ -76,7 +102,8 @@ export class ShopifyClient {
         this.token = undefined;
         continue;
       }
-      const body = (await res.json()) as { data?: T; errors?: { message: string; extensions?: { code?: string } }[]; extensions?: any };
+      const body = (await res.json()) as { data?: T; errors?: { message: string; extensions?: { code?: string } }[] | string; extensions?: any };
+      if (typeof body.errors === 'string') throw new ShopifyError(`Shopify error (HTTP ${res.status}): ${body.errors}`, true);
       if (body.errors?.length) {
         const throttled = body.errors.some((e) => e.extensions?.code === 'THROTTLED');
         if (throttled && attempt < 8) {

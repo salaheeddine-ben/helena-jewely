@@ -83,9 +83,9 @@ async function handleShopifyInstall(res: ServerResponse, url: URL, cfg: Config) 
   }
   if (!code) return html(res, 200, 'Aucun code reçu (installation déjà gérée par Shopify). Si le jeton manque, désinstallez puis réinstallez l\u2019app.');
   try {
-    const { accessToken, scope } = await exchangeAuthorizationCode(shop, cfg.shopify.clientId, cfg.shopify.clientSecret, code);
-    saveStoredToken(cfg.shopify.tokenFile, { shop, accessToken, scope, obtainedAt: new Date().toISOString() });
-    log.info('shopify install: offline token stored', { shop, scope });
+    const t = await exchangeAuthorizationCode(shop, cfg.shopify.clientId, cfg.shopify.clientSecret, code);
+    saveStoredToken(cfg.shopify.tokenFile, { shop, ...t, obtainedAt: new Date().toISOString() });
+    log.info('shopify install: offline token stored', { shop, scope: t.scope, expiring: !!t.refreshToken });
     html(res, 200, 'Installation terminée : le connecteur a reçu son accès à la boutique. Vous pouvez fermer cette page.');
   } catch (err) {
     log.error('shopify install: code exchange failed', { error: err });

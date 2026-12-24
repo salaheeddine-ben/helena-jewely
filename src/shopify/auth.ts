@@ -3,7 +3,7 @@
 // installs the app (legacy install flow), Shopify redirects to /auth/callback with a one-time `code`; we check the
 // signature, exchange the code for an offline access token and keep it in the data directory.
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 export interface StoredShopifyToken {
@@ -11,6 +11,18 @@ export interface StoredShopifyToken {
   accessToken: string;
   scope: string;
   obtainedAt: string;
+  /** Expiring offline token (Shopify refuses non-expiring ones): access token lifetime end, ISO date. */
+  expiresAt?: string;
+  refreshToken?: string;
+  refreshExpiresAt?: string;
+}
+
+export interface TokenResponse {
+  accessToken: string;
+  scope: string;
+  expiresAt?: string;
+  refreshToken?: string;
+  refreshExpiresAt?: string;
 }
 
 /** Query-string signature: HMAC-SHA256 (hex, key = client secret) of the sorted `k=v` pairs joined by `&`, without `hmac`. */
@@ -44,24 +56,51 @@ export function loadStoredToken(file: string): StoredShopifyToken | undefined {
 
 export function saveStoredToken(file: string, token: StoredShopifyToken): void {
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify(token, null, 2), { mode: 0o600 });
-  chmodSync(file, 0o600);
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, JSON.stringify(token, null, 2), { mode: 0o600 });
+  chmodSync(tmp, 0o600);
+  renameSync(tmp, file); // atomic: the refresh token rotates on every use, a half-written file would lose access
 }
 
-export async function exchangeAuthorizationCode(
-  shop: string, clientId: string, clientSecret: string, code: string,
-): Promise<{ accessToken: string; scope: string }> {
+async function tokenRequest(shop: string, params: Record<string, string>, what: string): Promise<TokenResponse> {
   const res = await fetch(`https://${shop}/admin/oauth/access_token`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code }),
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+    body: new URLSearchParams(params),
     signal: AbortSignal.timeout(20_000),
   });
   const text = await res.text();
-  if (!res.ok) throw new Error(`Shopify code exchange failed: HTTP ${res.status} ${text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').slice(0, 300)}`);
-  const body = JSON.parse(text) as { access_token?: string; scope?: string };
-  if (!body.access_token) throw new Error('Shopify code exchange: no access_token in the response');
-  return { accessToken: body.access_token, scope: body.scope ?? '' };
+  if (!res.ok) throw new Error(`Shopify ${what} failed: HTTP ${res.status} ${text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').slice(0, 300)}`);
+  const body = JSON.parse(text) as { access_token?: string; scope?: string; expires_in?: number; refresh_token?: string; refresh_token_expires_in?: number };
+  if (!body.access_token) throw new Error(`Shopify ${what}: no access_token in the response`);
+  const now = Date.now();
+  return {
+    accessToken: body.access_token,
+    scope: body.scope ?? '',
+    expiresAt: body.expires_in ? new Date(now + body.expires_in * 1000).toISOString() : undefined,
+    refreshToken: body.refresh_token,
+    refreshExpiresAt: body.refresh_token_expires_in ? new Date(now + body.refresh_token_expires_in * 1000).toISOString() : undefined,
+  };
+}
+
+/** Authorization code -> EXPIRING offline token (1 h) + refresh token (90 d). Shopify rejects non-expiring tokens on the Admin API. */
+export function exchangeAuthorizationCode(shop: string, clientId: string, clientSecret: string, code: string): Promise<TokenResponse> {
+  return tokenRequest(shop, { client_id: clientId, client_secret: clientSecret, code, expiring: '1' }, 'code exchange');
+}
+
+/** Renews the access token. Shopify rotates the refresh token: the new pair must be stored right away. */
+export function refreshAccessToken(shop: string, clientId: string, clientSecret: string, refreshToken: string): Promise<TokenResponse> {
+  return tokenRequest(shop, { client_id: clientId, client_secret: clientSecret, grant_type: 'refresh_token', refresh_token: refreshToken }, 'token refresh');
+}
+
+/** One-off migration of an older non-expiring offline token to an expiring one (no reinstall needed). */
+export function migrateToExpiring(shop: string, clientId: string, clientSecret: string, oldToken: string): Promise<TokenResponse> {
+  const t = 'urn:shopify:params:oauth:token-type:offline-access-token';
+  return tokenRequest(shop, {
+    client_id: clientId, client_secret: clientSecret,
+    grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+    subject_token: oldToken, subject_token_type: t, requested_token_type: t, expiring: '1',
+  }, 'token migration');
 }
 
 /** Stateless OAuth `state`: "<unix seconds>.<hmac>", bound to the shop, valid 15 minutes. */

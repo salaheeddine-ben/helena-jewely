@@ -60,3 +60,11 @@ test('authorize url carries client id, scopes, redirect and state', () => {
   assert.equal(u.searchParams.get('redirect_uri'), 'https://c.test/auth/callback');
   assert.equal(u.searchParams.get('state'), 's1.abc');
 });
+
+test('stored expiring token keeps its refresh token', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'tok-')), 'sub', 'shopify-token.json');
+  saveStoredToken(file, { shop: 's.myshopify.com', accessToken: 'a', scope: 'x', obtainedAt: 'n', expiresAt: '2030-01-01T00:00:00Z', refreshToken: 'r', refreshExpiresAt: '2030-04-01T00:00:00Z' });
+  const t = loadStoredToken(file);
+  assert.equal(t?.refreshToken, 'r');
+  assert.equal(t?.expiresAt, '2030-01-01T00:00:00Z');
+});

@@ -2,7 +2,7 @@
 // Shopify locations) and measures the SKU <-> ref match between the two catalogues before go-live.
 // Raw responses are saved to ./samples/ so the field-shape assumptions in docs/ARCHITECTURE.md can be checked.
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { loadConfig } from '../config.ts';
+import { loadConfig, normGateway } from '../config.ts';
 import { JewelyClient } from '../jewely/client.ts';
 import type { ErpProduct } from '../jewely/types.ts';
 import { ShopifyClient } from '../shopify/client.ts';
@@ -75,6 +75,14 @@ if (cfg.shopify.adminToken || cfg.shopify.clientId) {
 
   await section('Shopify: locations (SHOPIFY_LOCATION_ID)', async () => {
     for (const l of await shopify.locations()) console.log(`  ${l.id}  ${l.name}  ${l.isActive ? '' : '(inactive)'}`);
+  });
+
+  await section('Shopify: payment gateways of the 100 latest orders (JEWELY_PAYMENT_OPTION_MAP)', async () => {
+    const data: any = await shopify.graphql(`{ orders(first: 100, sortKey: CREATED_AT, reverse: true) { nodes { paymentGatewayNames } } }`);
+    const count = new Map<string, number>();
+    for (const o of data.orders.nodes) for (const g of o.paymentGatewayNames ?? []) count.set(g, (count.get(g) ?? 0) + 1);
+    if (!count.size) console.log('  (no order yet)');
+    for (const [g, n] of [...count].sort((a, b) => b[1] - a[1])) console.log(`  ${g}  (${n} orders)  -> key: ${normGateway(g)}`);
   });
 
   await section('Catalogue match: Shopify SKU <-> Jewely ref', async () => {

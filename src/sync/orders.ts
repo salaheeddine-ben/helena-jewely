@@ -5,7 +5,7 @@
 //   stock_first: pieces in stock are sold first (POST /sales, idempotent on externalId), the rest is ordered.
 // - Lines whose product isn't in Jewely are listed in the ERP notification for the shop to enter by hand.
 // - The Shopify payment is recorded as a deposit (POST /payments) on the customer.
-import type { Config } from '../config.ts';
+import { normGateway, type Config } from '../config.ts';
 import { addStockHold, type Db, getOrderLink, heldStockEntryIds, releaseHoldsForOrder, upsertOrderLink } from '../db.ts';
 import { extractId, type JewelyClient } from '../jewely/client.ts';
 import type { CreateContactBody, CreateOrderBody, CreatePaymentBody, CreateSaleBody, CustomerRef, ErpProduct, ErpStockEntry } from '../jewely/types.ts';
@@ -86,7 +86,7 @@ export async function importOrder(deps: OrderDeps, order: ShopifyOrder): Promise
   // 3. Payments first: one per successful Shopify transaction, unique `ref` (idempotent), their ids feed the documents
   let payments: { id: number | null; cents: number }[] = link?.erp_payments ? JSON.parse(link.erp_payments) : [];
   let paymentWarning: string | null = null;
-  if (!link?.erp_payments && cfg.jewely.paymentOptionId) {
+  if (!link?.erp_payments && (cfg.jewely.paymentOptionId || Object.keys(cfg.jewely.paymentOptionMap).length)) {
     const txs = order.admin_graphql_api_id ? await deps.shopify.orderTransactions(order.admin_graphql_api_id) : [];
     const built = buildPayments(order, txs, customer, cfg);
     paymentWarning = built.warning;
@@ -422,6 +422,14 @@ export function buildOrderBody(order: ShopifyOrder, lines: ResolvedLine[], custo
   };
 }
 
+/** Jewely payment option for a Shopify gateway: the mapped one, else JEWELY_PAYMENT_OPTION_ID, else a permanent error. */
+export function paymentOptionFor(cfg: Config, gateway: string | null, orderName: string): number {
+  const mapped = gateway ? cfg.jewely.paymentOptionMap[normGateway(gateway)] : undefined;
+  const id = mapped ?? cfg.jewely.paymentOptionId;
+  if (!id) throw new PermanentError(`Order ${orderName}: no Jewely payment option for Shopify gateway "${gateway ?? 'unknown'}" (set it in JEWELY_PAYMENT_OPTION_MAP or JEWELY_PAYMENT_OPTION_ID)`);
+  return id;
+}
+
 /**
  * One Jewely payment per successful Shopify transaction (spec 11). Only kind=sale and status=success count.
  * Amount in the customer's currency with the rate Shopify applied (spec 11.2); `ref` = shopify_tx_<id> is the idempotence key.
@@ -434,7 +442,7 @@ export function buildPayments(order: ShopifyOrder, txs: ShopifyTransaction[], cu
     const shop = parseMoney(t.shop.amount) ?? 0;
     const presented = parseMoney(t.presentment.amount) ?? 0;
     const base = {
-      customer, salePointId: cfg.jewely.webSalePointId, optionId: cfg.jewely.paymentOptionId!, date: date ?? undefined,
+      customer, salePointId: cfg.jewely.webSalePointId, optionId: paymentOptionFor(cfg, t.gateway, order.name), date: date ?? undefined,
       ref: `shopify_tx_${t.id}`, isDeposit: true, description: `Shopify ${order.name} ${t.gateway ?? ''}`.trim(),
     };
     if (t.presentment.currency === t.shop.currency) {

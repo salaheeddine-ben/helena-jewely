@@ -74,6 +74,8 @@ export interface Config {
     orderMode: OrderMode;
     orderFormat: 'products' | 'order_entries';
     paymentOptionId?: number;
+    /** Shopify gateway (normalised: lowercase, non-alphanumerics -> _) -> Jewely payment option id. */
+    paymentOptionMap: Record<string, number>;
     notifyRoles: string[];
     shippingProvisionName: string;
     vatRate: number;
@@ -111,6 +113,21 @@ export interface Config {
  * IDs that `npm run discover` prints. While DRY_RUN=true they may be missing (placeholder 0, nothing is written to the ERP),
  * so the server can already run to receive the Shopify install callback. With DRY_RUN=false they are required.
  */
+/** "shopify_payments=3,paypal=9" -> { shopify_payments: 3, paypal: 9 } */
+export function normGateway(g: string): string {
+  return g.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+}
+function paymentMap(raw: string | undefined): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const part of (raw ?? '').split(',').map((x) => x.trim()).filter(Boolean)) {
+    const [k, v] = part.split('=').map((x) => x.trim());
+    const id = Number(v);
+    if (!k || !Number.isInteger(id) || id <= 0) throw new Error(`JEWELY_PAYMENT_OPTION_MAP: bad entry "${part}" (expected gateway=id)`);
+    out[normGateway(k)] = id;
+  }
+  return out;
+}
+
 function idUntilGoLive(name: string, dryRun: boolean): number {
   if (dryRun && optStr(name) === undefined) {
     process.stderr.write(`config: ${name} is not set, using a placeholder because DRY_RUN=true (required before going live)\n`);
@@ -146,6 +163,7 @@ export function loadConfig(): Config {
       orderMode: (str('JEWELY_ORDER_MODE', 'customer_order') as OrderMode),
       orderFormat: (str('JEWELY_ORDER_FORMAT', 'products') as 'products' | 'order_entries'),
       paymentOptionId: optInt('JEWELY_PAYMENT_OPTION_ID'),
+      paymentOptionMap: paymentMap(optStr('JEWELY_PAYMENT_OPTION_MAP')),
       notifyRoles: list('JEWELY_NOTIFY_ROLES', ['Admin', 'Super Admin']),
       shippingProvisionName: str('JEWELY_SHIPPING_PROVISION_NAME', 'Livraison'),
       vatRate: Number(str('JEWELY_VAT_RATE', '0.20')),

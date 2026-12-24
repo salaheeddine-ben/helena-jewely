@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { getOrderLink, heldStockEntryIds, openMemoryDb } from '../src/db.ts';
 import { Queue } from '../src/queue.ts';
 import { allocatePayments, vatFor } from '../src/sync/vat.ts';
-import { buildPayments, buildSaleBody, handleCancelledOrder, importOrder, type ShopifyOrder, sizeFromVariantTitle } from '../src/sync/orders.ts';
+import { paymentOptionFor, buildPayments, buildSaleBody, handleCancelledOrder, importOrder, type ShopifyOrder, sizeFromVariantTitle } from '../src/sync/orders.ts';
 import { syncProduct } from '../src/sync/products.ts';
 import type { ErpProduct, ErpStockEntry } from '../src/jewely/types.ts';
 import { entry, product, testConfig } from './fixtures.ts';
@@ -319,4 +319,13 @@ test('a payment is shared between a sale and an order without exceeding what was
   assert.deepEqual(allocatePayments([{ id: 8823, cents: 216000 }], [120000, 96000]), [[{ id: 8823, value: 120000 }], [{ id: 8823, value: 96000 }]]);
   assert.deepEqual(allocatePayments([{ id: 1, cents: 99500 }], [0, 98000]), [[], [{ id: 1, value: 98000 }]], '15 EUR of shipping stays as customer credit');
   assert.deepEqual(allocatePayments([{ id: 1, cents: 5000 }, { id: 2, cents: 5000 }], [8000]), [[{ id: 1, value: 5000 }, { id: 2, value: 3000 }]]);
+});
+
+test('payment option follows the Shopify gateway, falls back to the default, else a permanent error', () => {
+  const cfg = testConfig({ paymentOptionMap: { shopify_payments: 3, paypal: 9 } });
+  assert.equal(paymentOptionFor(cfg, 'shopify_payments', '#1'), 3);
+  assert.equal(paymentOptionFor(cfg, 'PayPal', '#1'), 9);
+  assert.equal(paymentOptionFor(cfg, 'klarna', '#1'), 5); // default JEWELY_PAYMENT_OPTION_ID
+  const none = testConfig({ paymentOptionId: undefined, paymentOptionMap: { paypal: 9 } });
+  assert.throws(() => paymentOptionFor(none, 'klarna', '#2'), /klarna/);
 });

@@ -1,6 +1,6 @@
 // Durable job queue on SQLite. Webhook handlers only enqueue and answer right away (Shopify allows ~5 s),
 // and the heavy work runs here with retries and exponential backoff.
-import type { Db } from './db.ts';
+import { recordEvent, type Db } from './db.ts';
 import { log } from './lib/log.ts';
 import { sleep } from './lib/util.ts';
 
@@ -62,6 +62,15 @@ export class Queue {
     return this.db.prepare(`SELECT id, type, dedupe_key, attempts, last_error, updated_at FROM jobs WHERE status = 'dead' ORDER BY id DESC LIMIT ?`).all(limit);
   }
 
+  /** Runs a failed or waiting job again now. */
+  retryJob(id: number): boolean {
+    const res = this.db.prepare(`
+      UPDATE jobs SET status = 'pending', attempts = 0, run_at = ?, updated_at = ?,
+        dedupe_key = CASE WHEN EXISTS(SELECT 1 FROM jobs j WHERE j.dedupe_key = jobs.dedupe_key AND j.status = 'pending' AND j.id <> jobs.id) THEN NULL ELSE dedupe_key END
+      WHERE id = ? AND status IN ('dead', 'pending')`).run(Date.now(), Date.now(), id);
+    return Number(res.changes) > 0;
+  }
+
   retryDead(): number {
     const res = this.db.prepare(`UPDATE jobs SET status = 'pending', attempts = 0, run_at = ? WHERE status = 'dead'`).run(Date.now());
     return Number(res.changes);
@@ -112,6 +121,9 @@ export class Queue {
       const message = err instanceof Error ? err.message : String(err);
       const dead = attempts >= maxAttempts(job.type) || (err as { permanent?: boolean })?.permanent === true;
       const backoff = Math.min(60 * 60_000, 30_000 * 2 ** (attempts - 1)); // 30 s, 1 min, 2 min, ... capped at 1 h
+      let p: any = null;
+      try { p = JSON.parse(job.payload); } catch { /* unreadable payload: no order to name */ }
+      recordEvent(this.db, { level: 'error', step: 'erreur', orderId: p?.order?.id ?? p?.refund?.order_id, orderName: p?.order?.name, message });
       log[dead ? 'error' : 'warn']('job failed', { jobId: job.id, type: job.type, key: job.dedupe_key, attempts, dead, error: message });
       // A job can't go back to "pending" while another pending job holds its dedupe key, so free the key when it does.
       this.db.prepare(`

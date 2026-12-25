@@ -2,7 +2,11 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import type { Config } from './config.ts';
-import { type Db, eventSeen, markEventSeen, saveWebhookSample } from './db.ts';
+import { renderDashboard } from './dashboard.ts';
+import { checksDown, missedOrders } from './monitor.ts';
+import { fetchOrder } from './shopify/order-payload.ts';
+import type { ShopifyClient } from './shopify/client.ts';
+import { type Db, eventSeen, kvSet, markEventSeen, recordEvent, saveWebhookSample } from './db.ts';
 import { log } from './lib/log.ts';
 import type { Queue } from './queue.ts';
 import { extractJewelyRefs, verifyJewelySignature, verifyShopifyHmac } from './webhooks.ts';
@@ -15,15 +19,15 @@ const SHOPIFY_TOPICS: Record<string, 'order.import' | 'order.cancelled' | 'order
   'refunds/create': 'order.refund',
 };
 
-export function buildServer(cfg: Config, db: Db, queue: Queue): Server {
+export function buildServer(cfg: Config, db: Db, queue: Queue, shopify?: Pick<ShopifyClient, 'graphql'>): Server {
   return createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost');
       if (req.method === 'GET' && url.pathname === '/health') return json(res, 200, { ok: true });
-      // For an external uptime monitor: 503 when a job is dead or keeps failing (Jewely down, token revoked...). No details here.
+      // For an external uptime monitor: 503 when a job is dead or keeps failing, or when a check of monitor.ts is down. No details here.
       if (req.method === 'GET' && url.pathname === '/health/jobs') {
-        const stuck = queue.stuckCount();
-        return json(res, stuck ? 503 : 200, { ok: !stuck });
+        const ok = !queue.stuckCount() && !checksDown(db).length;
+        return json(res, ok ? 200 : 503, { ok });
       }
       if (req.method === 'GET' && url.pathname === '/auth/callback') return await handleShopifyInstall(res, url, cfg);
       if (req.method === 'GET' && url.pathname === '/') return handleAppUrl(res, url, cfg);
@@ -35,6 +39,7 @@ export function buildServer(cfg: Config, db: Db, queue: Queue): Server {
       if (req.method === 'POST' && jewelyMatch) {
         return await handleJewely(req, res, url, jewelyMatch[1], cfg, db, queue);
       }
+      if (url.pathname === '/suivi' || url.pathname.startsWith('/suivi/')) return await handleDashboard(req, res, url, cfg, db, queue, shopify);
       if (url.pathname.startsWith('/admin/')) return await handleAdmin(req, res, url, cfg, db, queue);
 
       json(res, 404, { error: 'not found' });
@@ -113,6 +118,7 @@ async function handleShopify(req: IncomingMessage, res: ServerResponse, cfg: Con
   queue.enqueue(kind, kind === 'order.refund' ? { refund: payload } : { order: payload }, { dedupeKey: `${kind}:${payload.id}` });
   // Marked only once queued: if queuing fails we answer 500 and Shopify's next attempt is accepted.
   if (eventId) markEventSeen(db, 'shopify', eventId);
+  if (kind === 'order.import') recordEvent(db, { level: 'ok', step: 'recue', orderId: payload.id, orderName: payload.name, message: `Payée sur Shopify, ${payload.total_price} ${payload.currency}` });
   log.info('shopify webhook queued', { topic, order: payload.name ?? payload.order_id });
   json(res, 200, { queued: true });
 }
@@ -145,6 +151,42 @@ async function handleJewely(req: IncomingMessage, res: ServerResponse, url: URL,
 
   log.info('jewely webhook queued', { type, refs: refs.length, stockEntryIds: stockEntryIds.length, sigOk });
   json(res, 200, { queued: true });
+}
+
+/** Monitoring page: HTTP Basic (any user name, DASHBOARD_PASSWORD). Absent from the server when no password is set. */
+async function handleDashboard(req: IncomingMessage, res: ServerResponse, url: URL, cfg: Config, db: Db, queue: Queue, shopify?: Pick<ShopifyClient, 'graphql'>) {
+  if (!cfg.dashboardPassword) return json(res, 404, { error: 'not found' });
+  const [scheme, value] = (header(req, 'authorization') ?? '').split(' ');
+  const password = scheme === 'Basic' ? Buffer.from(value ?? '', 'base64').toString('utf8').split(':').slice(1).join(':') : '';
+  if (!safeEq(password, cfg.dashboardPassword)) {
+    res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Suivi Helena Joy", charset="UTF-8"', 'Content-Type': 'text/plain; charset=utf-8' });
+    return void res.end('Mot de passe requis.');
+  }
+  if (req.method === 'GET' && url.pathname === '/suivi') {
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex', 'Referrer-Policy': 'same-origin',
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    });
+    return void res.end(renderDashboard(cfg, db));
+  }
+  if (req.method !== 'POST') return json(res, 404, { error: 'not found' });
+  // The browser sends the password by itself, so a form on another site must not be able to trigger an action.
+  if (header(req, 'origin') !== new URL(cfg.publicUrl).origin) return json(res, 403, { error: 'bad origin' });
+  const id = new URLSearchParams((await readBody(req, 10_000)).toString('utf8')).get('id') ?? '';
+  if (url.pathname === '/suivi/relancer') {
+    if (queue.retryJob(Number(id))) log.info('dashboard: job retried', { jobId: id });
+  } else if (url.pathname === '/suivi/importer') {
+    // Only an order that the check found missing: the page can't be used to push an old order into Jewely.
+    const missed = missedOrders(db);
+    if (!shopify || !missed.some((m) => m.id === id)) return json(res, 409, { error: 'not a missed order' });
+    const order = await fetchOrder(shopify, { id });
+    if (!order) return json(res, 404, { error: 'order not found' });
+    queue.enqueue('order.import', { order }, { dedupeKey: `order.import:${order.id}` });
+    recordEvent(db, { level: 'ok', step: 'recue', orderId: order.id, orderName: order.name, message: `Payée sur Shopify, ${order.total_price} ${order.currency} (importée depuis cette page)` });
+    kvSet(db, 'missed_orders', JSON.stringify(missed.filter((m) => m.id !== id)));
+  } else return json(res, 404, { error: 'not found' });
+  res.writeHead(303, { Location: '/suivi' });
+  res.end();
 }
 
 async function handleAdmin(req: IncomingMessage, res: ServerResponse, url: URL, cfg: Config, db: Db, queue: Queue) {

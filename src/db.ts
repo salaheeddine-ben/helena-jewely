@@ -93,6 +93,18 @@ function migrate(db: Db): void {
       updated_at INTEGER NOT NULL
     );
 
+    -- What happened, step by step, for the monitoring page. No customer data in here.
+    CREATE TABLE IF NOT EXISTS events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      at INTEGER NOT NULL,
+      level TEXT NOT NULL,           -- ok | warn | error
+      order_id TEXT,
+      order_name TEXT,
+      step TEXT NOT NULL,            -- recue | client | paiement | commande | notification | erreur | annulation | remboursement | controle | action
+      message TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS events_order ON events(order_id, id);
+
     CREATE TABLE IF NOT EXISTS jewely_webhook_secrets (
       type TEXT PRIMARY KEY,
       webhook_id INTEGER NOT NULL,
@@ -102,6 +114,16 @@ function migrate(db: Db): void {
   // One Jewely payment per successful Shopify transaction: JSON [{id, cents}] (id is null in a dry run).
   const cols = db.prepare('PRAGMA table_info(order_links)').all() as { name: string }[];
   if (!cols.some((c) => c.name === 'erp_payments')) db.exec('ALTER TABLE order_links ADD COLUMN erp_payments TEXT');
+}
+
+export interface EventRow { id: number; at: number; level: 'ok' | 'warn' | 'error'; order_id: string | null; order_name: string | null; step: string; message: string }
+
+/** Adds a line to the monitoring page. It must never break the work it describes. */
+export function recordEvent(db: Db, e: { level: EventRow['level']; step: string; message: string; orderId?: string | number | null; orderName?: string | null }): void {
+  try {
+    db.prepare('INSERT INTO events(at, level, order_id, order_name, step, message) VALUES(?, ?, ?, ?, ?, ?)')
+      .run(Date.now(), e.level, e.orderId == null ? null : String(e.orderId), e.orderName ?? null, e.step, e.message.slice(0, 1000));
+  } catch { /* monitoring only */ }
 }
 
 export function kvGet(db: Db, key: string): string | undefined {

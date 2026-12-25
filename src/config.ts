@@ -56,6 +56,8 @@ export interface Config {
   dataDir: string;
   dryRun: boolean;
   adminToken: string;
+  /** Password of the monitoring page /suivi. No password: no page. */
+  dashboardPassword?: string;
   logLevel: string;
   /** CSV that links Shopify SKUs to Jewely refs (built by `npm run build-mapping`). */
   mappingFile: string;
@@ -146,6 +148,7 @@ export function loadConfig(): Config {
     dataDir,
     dryRun,
     adminToken: str('ADMIN_TOKEN'),
+    dashboardPassword: optStr('DASHBOARD_PASSWORD'),
     logLevel: str('LOG_LEVEL', 'info'),
     mappingFile: str('MAPPING_FILE', './mapping.csv'),
 

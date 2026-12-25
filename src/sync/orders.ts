@@ -6,7 +6,7 @@
 // - Lines whose product isn't in Jewely are listed in the ERP notification for the shop to enter by hand.
 // - The Shopify payment is recorded as a deposit (POST /payments) on the customer.
 import { normGateway, type Config } from '../config.ts';
-import { addStockHold, type Db, getOrderLink, heldStockEntryIds, releaseHoldsForOrder, upsertOrderLink } from '../db.ts';
+import { addStockHold, type Db, getOrderLink, heldStockEntryIds, recordEvent, releaseHoldsForOrder, upsertOrderLink } from '../db.ts';
 import { extractId, type JewelyClient } from '../jewely/client.ts';
 import type { CreateContactBody, CreateOrderBody, CreatePaymentBody, CreateSaleBody, CustomerRef, ErpProduct, ErpStockEntry } from '../jewely/types.ts';
 import { log } from '../lib/log.ts';
@@ -68,6 +68,7 @@ export async function importOrder(deps: OrderDeps, order: ShopifyOrder): Promise
     log.info('order.import: already processed', { order: order.name, status: link.status });
     return;
   }
+  const step = (level: 'ok' | 'warn', name: string, message: string) => recordEvent(db, { level, step: name, orderId, orderName: order.name, message });
   if (order.currency !== 'EUR') {
     throw new PermanentError(`Order ${order.name}: shop currency ${order.currency} is not EUR (ERP sales are booked in EUR)`);
   }
@@ -77,6 +78,7 @@ export async function importOrder(deps: OrderDeps, order: ShopifyOrder): Promise
     ? { type: link.erp_customer_type as CustomerRef['type'], id: link.erp_customer_id }
     : await resolveCustomer(deps, order);
   upsertOrderLink(db, { shopify_order_id: orderId, shopify_order_name: order.name, status: link?.status ?? 'pending', erp_customer_type: customer.type, erp_customer_id: customer.id });
+  step('ok', 'client', `Client Jewely #${customer.id}`);
 
   // 2. Line resolution: SKU -> ERP product -> physical pieces
   const resolved = await resolveLines(deps, order);
@@ -97,6 +99,8 @@ export async function importOrder(deps: OrderDeps, order: ShopifyOrder): Promise
       upsertOrderLink(db, { shopify_order_id: orderId, status: 'pending', erp_payments: JSON.stringify(payments), erp_payment_id: payments[0].id });
     }
   }
+  if (payments.length) step('ok', 'paiement', `${(payments.reduce((s, p) => s + p.cents, 0) / 100).toFixed(2)} € enregistrés (${payments.map((p) => `#${p.id ?? '?'}`).join(', ')})`);
+  else step('warn', 'paiement', paymentWarning ?? 'Aucun paiement enregistré');
   const usable = payments.filter((p): p is { id: number; cents: number } => p.id !== null);
   const paymentId = payments[0]?.id ?? null;
   const total = parseMoney(order.total_price) ?? 0;
@@ -133,6 +137,10 @@ export async function importOrder(deps: OrderDeps, order: ShopifyOrder): Promise
   const status = manual.length ? 'partial' : 'synced';
   upsertOrderLink(db, { shopify_order_id: orderId, status, detail: manual.map((r) => `${describe(r.line)} : ${r.manual}`).join('\n') || null });
 
+  const docs = [saleId ? `Vente #${saleId}` : null, erpOrderId ? `Commande client #${erpOrderId}` : null].filter(Boolean).join(', ');
+  if (manual.length) step('warn', 'commande', `${docs ? `${docs}. ` : ''}À saisir à la main : ${manual.map((r) => `${describe(r.line)} (${r.manual})`).join(' ; ')}`);
+  else step('ok', 'commande', docs || 'Aucun document à créer');
+
   const shipping = shippingTotal(order);
   await jewely.notify({
     roles: cfg.jewely.notifyRoles,
@@ -150,7 +158,10 @@ export async function importOrder(deps: OrderDeps, order: ShopifyOrder): Promise
       paymentWarning ? `⚠ ${paymentWarning}` : null,
       order.note ? `Note client : ${order.note}` : null,
     ].filter(Boolean).join('\n'),
-  }).catch((e) => log.warn('order.import: notification failed', { error: e }));
+  }).then(() => step('ok', 'notification', 'Notification envoyée dans Jewely'), (e) => {
+    step('warn', 'notification', `Notification non envoyée : ${e instanceof Error ? e.message : e}`);
+    log.warn('order.import: notification failed', { error: e });
+  });
 
   if (order.admin_graphql_api_id && (saleId || erpOrderId || paymentId)) {
     const tags = [
@@ -178,6 +189,7 @@ export async function handleCancelledOrder(deps: OrderDeps, order: ShopifyOrder)
   if (deps.cfg.sync.products) refs.forEach((ref) => deps.queue.enqueue('product.sync', { ref }, { dedupeKey: `product:${ref}` }));
   // Recorded even when the order isn't imported yet, so a late import doesn't create it.
   upsertOrderLink(deps.db, { shopify_order_id: orderId, shopify_order_name: order.name, status: 'cancelled' });
+  recordEvent(deps.db, { level: 'warn', step: 'annulation', orderId, orderName: order.name, message: link ? 'Annulée sur Shopify : à annuler dans Jewely' : 'Annulée sur Shopify avant son import : rien à faire dans Jewely' });
   if (!link) return;
   await deps.jewely.notify({
     roles: deps.cfg.jewely.notifyRoles,
@@ -197,6 +209,7 @@ export async function handleRefund(deps: OrderDeps, refund: { order_id: number; 
   const link = getOrderLink(deps.db, String(refund.order_id));
   if (!link) return;
   const amount = (refund.transactions ?? []).reduce((s, t) => s + (parseMoney(t.amount) ?? 0), 0);
+  recordEvent(deps.db, { level: 'warn', step: 'remboursement', orderId: refund.order_id, orderName: link.shopify_order_name, message: `Remboursement de ${amount.toFixed(2)} € sur Shopify : avoir à faire dans Jewely` });
   await deps.jewely.notify({
     roles: deps.cfg.jewely.notifyRoles,
     salePointId: deps.cfg.jewely.webSalePointId,
